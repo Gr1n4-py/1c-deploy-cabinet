@@ -18,6 +18,10 @@ const crypto = require('crypto');
 const HOST = '127.0.0.1';
 const PORT = 8181;
 const APP_ORIGIN = `http://${HOST}:${PORT}`;
+// Сессионный токен мутаций API (ревью 1.1): генерируется при каждом старте.
+// Кастомный заголовок X-Cabinet-Session вынуждает чужую страницу делать
+// preflight-запрос, который отклоняется из-за отсутствия CORS-заголовков.
+const SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
 const DATA_DIR = path.join(process.env.LOCALAPPDATA, '1c-deploy-cabinet');
 const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
 const USERS_PATH = path.join(DATA_DIR, 'users.json');
@@ -43,19 +47,100 @@ let mainWindow = null;
 // true, пока в окне открыт внешний сайт (например, Глаша)
 let externalMode = false;
 
+// ---------- лог main-процесса в файл (ревью 4.4) ----------
+// console.* не виден в собранном exe — дублируем в кольцевой лог
+// %LOCALAPPDATA%\1c-deploy-cabinet\logs\main.log (ротация на 1 МБ).
+const LOG_DIR = path.join(DATA_DIR, 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'main.log');
+const LOG_MAX_BYTES = 1024 * 1024;
+
+function appendMainLog(level, args) {
+  const line = `[${new Date().toISOString()}] [${level}] ${args.map((a) => {
+    if (typeof a === 'string') return a;
+    try { return JSON.stringify(a); } catch { return String(a); }
+  }).join(' ')}\r\n`;
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    if (fs.existsSync(LOG_FILE) && fs.statSync(LOG_FILE).size > LOG_MAX_BYTES) {
+      const prev = `${LOG_FILE}.1`;
+      try { fs.unlinkSync(prev); } catch { /* не критично */ }
+      fs.renameSync(LOG_FILE, prev);
+    }
+    fs.appendFileSync(LOG_FILE, line, 'utf8');
+  } catch { /* лог не критичен */ }
+}
+
+const origConsoleLog = console.log.bind(console);
+const origConsoleError = console.error.bind(console);
+console.log = (...args) => { origConsoleLog(...args); appendMainLog('info', args); };
+console.error = (...args) => { origConsoleError(...args); appendMainLog('error', args); };
+// Ревью 2.3 (дополнение): непойманное исключение в main — как минимум в лог
+process.on('uncaughtException', (err) => {
+  appendMainLog('fatal', [err.stack ?? err.message]);
+});
+
 // ---------- утилиты ----------
+
+// BOM (например, после сохранения registry.json в Блокноте) ломал JSON.parse —
+// «пропали все проекты» (ревью 2.2). Отрезаем BOM перед парсингом.
+function stripBom(text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+}
 
 async function readJson(file) {
   try {
-    return JSON.parse(await fsp.readFile(file, 'utf8'));
+    return JSON.parse(stripBom(await fsp.readFile(file, 'utf8')));
   } catch {
     return null;
   }
 }
 
+// Атомарная запись (ревью 2.1): temp-файл → rename — обрыв записи не оставит
+// битый JSON. rename поверх существующего на Windows может дать EPERM
+// (антивирус/локер) — несколько ретраев.
+async function renameWithRetry(tmp, file) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(tmp, file);
+      return;
+    } catch (err) {
+      if (attempt >= 5) {
+        try { await fsp.unlink(tmp); } catch { /* не критично */ }
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+    }
+  }
+}
+
 async function writeJson(file, obj) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
-  await fsp.writeFile(file, JSON.stringify(obj, null, 2), 'utf8');
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  await fsp.writeFile(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  await renameWithRetry(tmp, file);
+}
+
+// Последовательная очередь мутаций JSON (ревью 2.1): Node однопоточный,
+// сериализуем read-modify-write на каждый файл — конкурентные вызовы
+// (правка из UI + запись реестра процессом runner) не теряют правки.
+const jsonQueues = new Map();
+
+function enqueueJson(file, op) {
+  const prev = jsonQueues.get(file) ?? Promise.resolve();
+  const next = prev.then(op, op); // ошибка предыдущей операции не блокирует следующую
+  jsonQueues.set(file, next.catch(() => {}));
+  return next;
+}
+
+// Read-modify-write под очередью. mutator получает текущий объект (или fallback,
+// если файл отсутствует/бит) и возвращает новый; возвращенный null = нет записи.
+async function updateJson(file, fallback, mutator) {
+  return enqueueJson(file, async () => {
+    const current = (await readJson(file)) ?? fallback;
+    const updated = mutator(current);
+    if (updated !== null) await writeJson(file, updated);
+    return updated;
+  });
 }
 
 function send(res, code, obj) {
@@ -64,13 +149,88 @@ function send(res, code, obj) {
   res.end(body);
 }
 
-function readBody(req) {
+// ---------- защита локального API (CSRF / DNS-rebinding, ревью 1.1) ----------
+
+// Разрешенный Origin: наш, localhost-вариант или запрос без Origin
+// (curl/runner/адресная строка). Чужой сайт присылает свой Origin — отказ.
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (origin === undefined || origin === '') return true;
+  if (origin === 'null') return false;
+  const allowed = [APP_ORIGIN, `http://localhost:${PORT}`];
+  // Дев-режим: страница vite (5173) ходит через прокси на этот сервер
+  if (!app.isPackaged) allowed.push('http://localhost:5173', 'http://127.0.0.1:5173');
+  return allowed.includes(String(origin));
+}
+
+// Host должен быть нашим — защита от DNS-rebinding (внешний домен,
+// перепривязанный на 127.0.0.1, придет с чужим Host).
+function hostAllowed(req) {
+  const host = String(req.headers.host ?? '').toLowerCase();
+  return host === `${HOST}:${PORT}` || host === `localhost:${PORT}`;
+}
+
+// Настройки: структурная валидация (ревью 1.6) — settings.json не должен
+// портиться произвольным мусором через API.
+function isSafeText(v, maxLen, allowQuotes) {
+  if (typeof v !== 'string' || v.length > maxLen) return false;
+  if (/[\x00-\x1f\x7f]/.test(v)) return false;
+  if (!allowQuotes && /["`]/.test(v)) return false;
+  return true;
+}
+
+function sanitizeSettings(body) {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
+  const out = { version: 1 };
+  if (body.tools !== undefined) {
+    if (typeof body.tools !== 'object' || body.tools === null || Array.isArray(body.tools)) return null;
+    const tools = {};
+    for (const [id, entry] of Object.entries(body.tools)) {
+      if (typeof id !== 'string' || id.length > 100 || typeof entry !== 'object' || entry === null) return null;
+      if (entry.path !== undefined) {
+        if (!isSafeText(entry.path, 1000, false)) return null;
+        tools[id] = { path: entry.path };
+      }
+    }
+    out.tools = tools;
+  }
+  if (body.ibPresets !== undefined) {
+    if (!Array.isArray(body.ibPresets) || body.ibPresets.length > 50) return null;
+    const presets = [];
+    for (const item of body.ibPresets) {
+      if (typeof item !== 'object' || item === null) return null;
+      if (!isSafeText(item.user ?? '', 200, true)) return null;
+      if (!isSafeText(item.password ?? '', 200, true)) return null;
+      if (!isSafeText(item.note ?? '', 200, true)) return null;
+      presets.push({ user: item.user ?? '', password: item.password ?? '', note: item.note ?? '' });
+    }
+    out.ibPresets = presets;
+  }
+  return out;
+}
+
+function readBody(req, limit = 2 * 1024 * 1024) {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', (chunk) => { data += chunk; });
-    req.on('end', () => {
-      try { resolve(data ? JSON.parse(data) : null); } catch { resolve(null); }
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    req.on('data', (chunk) => {
+      data += chunk;
+      if (data.length > limit) {
+        // Ревью 2.8: ограничение размера тела — локальный DoS памяти исключен
+        finish(null);
+        req.destroy();
+      }
     });
+    req.on('end', () => {
+      try { finish(data ? JSON.parse(data) : null); } catch { finish(null); }
+    });
+    req.on('error', () => finish(null));
+    req.on('aborted', () => finish(null));
   });
 }
 
@@ -188,11 +348,16 @@ async function handleSettingsPut(req, res) {
     send(res, 400, { error: 'Ожидался JSON' });
     return;
   }
+  const clean = sanitizeSettings(body);
+  if (!clean) {
+    send(res, 400, { error: 'Некорректный формат настроек (проверьте tools и ibPresets)' });
+    return;
+  }
   // Слияние с текущими настройками: страница настроек шлет только пути
   // инструментов, прочие ключи (например ibPresets) не должны теряться.
   const current = (await readJson(SETTINGS_PATH)) ?? {};
-  const merged = { ...current, ...body, version: 1 };
-  if (body.tools) merged.tools = { ...(current.tools ?? {}), ...body.tools };
+  const merged = { ...current, ...clean, version: 1 };
+  if (clean.tools) merged.tools = { ...(current.tools ?? {}), ...clean.tools };
   await writeJson(SETTINGS_PATH, merged);
   send(res, 200, { ok: true });
 }
@@ -213,6 +378,19 @@ async function handleToolsCheck(req, res) {
     exists = false;
   }
   send(res, 200, { exists });
+}
+
+// Ревью 4.2: проверка занятости порта публикации заранее — в мастере,
+// а не падением шага 09 через полчаса
+async function handlePortCheck(req, res) {
+  const body = await readBody(req);
+  const portRaw = String(body?.port ?? '').trim();
+  const port = /^\d+$/.test(portRaw) ? Number(portRaw) : NaN;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    send(res, 400, { error: 'Некорректный порт (ожидалось число 1–65535)' });
+    return;
+  }
+  send(res, 200, { port, busy: await probeTcpPort(port, 800) });
 }
 
 async function handleToolsDetect(req, res) {
@@ -278,7 +456,8 @@ async function handleUsers(req, res, query) {
 
 async function handleLogin(req, res) {
   const body = await readBody(req);
-  const name = String(body?.name ?? '').trim();
+  // Ревью 3.2: ограничение длины — длинное имя ломало верстку чипа пользователя
+  const name = String(body?.name ?? '').trim().slice(0, 100);
   if (!name) {
     send(res, 400, { error: 'Не указано имя пользователя' });
     return;
@@ -297,6 +476,47 @@ async function handleLogin(req, res) {
   send(res, 200, { isNew });
 }
 
+// ---------- блокировка параллельных деплоев (ревью 2.7) ----------
+// deploy.lock в runs\: два параллельных прогона патчили бы один httpd.conf,
+// реестр и работали с одной ИБ. Живость определяется по PID процесса runner:
+// мертвый процесс = lock автоматически протух; страховка — возраст 4 часа.
+function deployLockPath() {
+  return path.join(DEPLOY_ROOT, 'runs', 'deploy.lock');
+}
+
+// Ревью 2.17: хвостовой backslash ломал кавычинг аргументов ("C:\base\" —
+// \ экранирует кавычку). Нормализуем пути манифеста (корень диска не трогаем).
+function normalizeWinPath(p) {
+  const s = String(p ?? '').trim();
+  if (s.length > 3 && /[\\/]+$/.test(s)) return s.replace(/[\\/]+$/, '');
+  return s;
+}
+
+function activeDeployLock() {
+  try {
+    const info = JSON.parse(stripBom(fs.readFileSync(deployLockPath(), 'utf8')));
+    const pid = Number(info.pid);
+    const ageMin = (Date.now() - new Date(info.startedAt ?? 0).getTime()) / 60000;
+    let alive = false;
+    if (Number.isInteger(pid) && pid > 0) {
+      try { process.kill(pid, 0); alive = true; } catch (e) { alive = e.code === 'EPERM'; }
+    }
+    if (alive && ageMin >= 0 && ageMin < 240) {
+      return { runId: String(info.runId ?? ''), pid, startedAt: String(info.startedAt ?? '') };
+    }
+  } catch { /* нет/битый lock — деплои свободны */ }
+  return null;
+}
+
+function writeDeployLock(runId, pid) {
+  try {
+    fs.mkdirSync(path.dirname(deployLockPath()), { recursive: true });
+    fs.writeFileSync(deployLockPath(), JSON.stringify({ runId, pid, startedAt: new Date().toISOString() }), 'utf8');
+  } catch (err) {
+    console.error(`[cabinet] не удалось записать deploy.lock: ${err.message}`);
+  }
+}
+
 async function handleDeploy(req, res) {
   const m = await readBody(req);
   if (!m) {
@@ -304,19 +524,20 @@ async function handleDeploy(req, res) {
     return;
   }
   const errors = [];
-  const name = String(m.name ?? '');
-  const projectDir = String(m.projectDir ?? '');
-  const dtPath = String(m.dtPath ?? '');
-  const templateCfPath = String(m.templateCfPath ?? '');
-  const platform = String(m.platformVersion ?? '');
+  const name = String(m.name ?? '').trim();
+  const projectDir = normalizeWinPath(m.projectDir);
+  const dtPath = normalizeWinPath(m.dtPath);
+  const templateCfPath = normalizeWinPath(m.templateCfPath);
+  const templateDir = normalizeWinPath(m.templateDir);
+  const platform = String(m.platformVersion ?? '').trim();
   const dbUser = String(m.dbUser ?? '');
-  const prefix = String(m.prefix ?? '');
-  const apacheDir = String(m.apacheDir ?? '');
+  const prefix = String(m.prefix ?? '').trim();
+  const apacheDir = normalizeWinPath(m.apacheDir);
   const ibSource = String(m.ibSource ?? 'dt');
   const existingIb = ibSource === 'existing';
   const ex = m.existing ?? {};
   const exKind = String(ex.kind ?? 'file') === 'server' ? 'server' : 'file';
-  const exPath = String(ex.path ?? '').trim();
+  const exPath = normalizeWinPath(ex.path);
   const exSrvr = String(ex.srvr ?? '').trim();
   const exRef = String(ex.ref ?? '').trim();
   const exPublishUrl = String(ex.publishUrl ?? '').trim();
@@ -378,7 +599,10 @@ async function handleDeploy(req, res) {
   // развертке новой базы). Для серверной ИБ публикацию выполняет
   // администратор сервера — Apache не нужен.
   const needApache = existingIb ? exKind === 'file' : true;
-  const port = parseInt(String(m.publishPort ?? ''), 10);
+  // Ревью 2.10: parseInt('8080abc') = 8080 — мусор проходил валидацию.
+  // Строгая проверка: только цифры.
+  const portRaw = String(m.publishPort ?? '').trim();
+  const port = /^\d+$/.test(portRaw) ? Number(portRaw) : NaN;
   if (needApache) {
     if (!Number.isFinite(port)) errors.push('Порт публикации должен быть числом');
     else if (port <= 1024 || port > 65535) errors.push('Порт публикации должен быть в диапазоне 1025–65535');
@@ -388,6 +612,17 @@ async function handleDeploy(req, res) {
 
   if (errors.length > 0) {
     send(res, 400, { errors });
+    return;
+  }
+
+  // Ревью 2.7: защита от параллельных деплоев — два прогона патчили бы один
+  // httpd.conf/реестр и работали с одной ИБ (запрещено платформой)
+  const active = activeDeployLock();
+  if (active) {
+    send(res, 409, {
+      error: `Уже выполняется развертка (прогон ${active.runId}, PID ${active.pid}, старт ${active.startedAt}). ` +
+        `Дождитесь завершения; если процесс завершился аварийно, удалите файл ${path.join(DEPLOY_ROOT, 'runs', 'deploy.lock')}.`,
+    });
     return;
   }
 
@@ -401,7 +636,7 @@ async function handleDeploy(req, res) {
     runDir,
     name,
     projectDir,
-    templateDir: String(m.templateDir ?? ''),
+    templateDir,
     ibSource: existingIb ? 'existing' : (templateCfPath ? 'template-cf' : 'dt'),
     dtPath: existingIb ? '' : dtPath,
     templateCfPath: existingIb ? '' : templateCfPath,
@@ -458,6 +693,16 @@ async function handleDeploy(req, res) {
   const pid = child.pid;
   child.unref();
   fs.closeSync(consoleFd);
+  writeDeployLock(runId, pid);
+  // Ревью 2.3: без обработчика 'error' (EBUSY/EPERM/антивирус) падал весь
+  // main-процесс Electron
+  child.on('error', (err) => {
+    console.error(`[cabinet] не удалось запустить runner: ${err.message}`);
+    try {
+      const evt = JSON.stringify({ ts: new Date().toISOString(), step: 'prepare', phase: 'error', detail: `runner не запущен: ${err.message}` });
+      fs.appendFileSync(path.join(runDir, 'steps.jsonl'), evt + '\r\n', 'utf8');
+    } catch { /* log-файл недоступен — не критично */ }
+  });
   console.log(`[cabinet] runner запущен: PID ${pid}, прогон ${runId}`);
 
   send(res, 200, { runId, runDir, manifestPath });
@@ -495,24 +740,41 @@ async function handleProjectsDelete(req, res) {
     return;
   }
 
-  // 1. Удалить из реестра
+  // Ревью 1.2: удалять можно ТОЛЬКО проект, зарегистрированный в реестре —
+  // API не должно быть способом удалить произвольный каталог диска.
   const registry = await readJson(REGISTRY_PATH);
   const projects = Array.isArray(registry?.projects) ? registry.projects : [];
-  const kept = projects.filter((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() !== normalized);
-  await writeJson(REGISTRY_PATH, { version: 1, projects: kept });
+  const entry = projects.find((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() === normalized);
+  if (!entry) {
+    send(res, 404, { error: 'Проект не найден в реестре — удаление каталога запрещено' });
+    return;
+  }
 
-  // 2. Удалить файлы проекта (по флагу)
+  // Ревью 2.5: сначала файлы, потом реестр — если удаление файлов не удалось,
+  // запись остается и пользователь может повторить только удаление файлов.
   let filesDeleted = false;
   if (deleteFiles && fs.existsSync(normalized)) {
     try {
       await fsp.rm(normalized, { recursive: true, force: true });
       filesDeleted = true;
     } catch (err) {
-      send(res, 500, { error: `Не удалось удалить папку проекта: ${err.message}` });
+      send(res, 500, { error: `Не удалось удалить папку проекта (запись в реестре сохранена): ${err.message}` });
       return;
     }
   }
-  send(res, 200, { ok: true, filesDeleted });
+
+  // Ревью 3.1: мутируем весь объект реестра (неизвестные корневые поля
+  // сохраняются), под очередью мутаций — гонок с runner не будет.
+  let registryError = '';
+  try {
+    await updateJson(REGISTRY_PATH, { version: 1, projects: [] }, (reg) => {
+      const arr = Array.isArray(reg.projects) ? reg.projects : [];
+      return { ...reg, version: reg.version ?? 1, projects: arr.filter((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() !== normalized) };
+    });
+  } catch (err) {
+    registryError = err.message;
+  }
+  send(res, 200, registryError ? { ok: true, filesDeleted, registryError } : { ok: true, filesDeleted });
 }
 
 // Переименование проекта: меняется только наименование в реестре (каталог на
@@ -536,13 +798,18 @@ async function handleProjectsRename(req, res) {
   const registry = await readJson(REGISTRY_PATH);
   const projects = Array.isArray(registry?.projects) ? registry.projects : [];
   const normalized = path.resolve(projectDir).toLowerCase();
-  const entry = projects.find((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() === normalized);
-  if (!entry) {
+  const exists = projects.some((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() === normalized);
+  if (!exists) {
     send(res, 404, { error: 'Проект не найден в реестре' });
     return;
   }
-  entry.name = name;
-  await writeJson(REGISTRY_PATH, { version: 1, projects });
+  // Ревью 3.1: мутируем весь объект реестра — неизвестные корневые поля
+  // (настройки реестра, locks из D7) не стираются.
+  await updateJson(REGISTRY_PATH, { version: 1, projects: [] }, (reg) => {
+    const arr = Array.isArray(reg.projects) ? reg.projects : [];
+    const next = arr.map((p) => (path.resolve(String(p.projectDir ?? '')).toLowerCase() === normalized ? { ...p, name } : p));
+    return { ...reg, version: reg.version ?? 1, projects: next };
+  });
   send(res, 200, { ok: true, name });
 }
 
@@ -763,6 +1030,10 @@ function runSetupQuiet(setupPath, installDir, timeoutMs) {
 function launchSetupInteractive(setupPath) {
   const child = spawn(setupPath, [], { detached: true, windowsHide: false, stdio: 'ignore' });
   child.unref();
+  // Ревью 2.3: ошибка запуска (EBUSY/EPERM) не должна валить main-процесс
+  child.on('error', (err) => {
+    console.error(`[cabinet] не удалось запустить установщик: ${err.message}`);
+  });
 }
 
 async function handleTemplatesInstall(req, res) {
@@ -782,9 +1053,20 @@ async function handleTemplatesInstall(req, res) {
   let keepTmp = false;
   try {
     await fsp.mkdir(tmp, { recursive: true });
+    // Распаковка через одноразовый .ps1 с параметрами: путь не вклеивается в
+    // текст команды, инъекция через zipPath невозможна (spawn с массивом
+    // аргументов экранирует значения сам). Ревью 1.3.
+    const unpackScript = path.join(tmp, 'cabinet-unpack.ps1');
+    await fsp.writeFile(
+      unpackScript,
+      ['param([string]$Zip, [string]$Dest)',
+       'Expand-Archive -LiteralPath $Zip -DestinationPath $Dest -Force',
+      ].join('\r\n'),
+      'utf8',
+    );
     const r = spawnSync('powershell.exe', [
-      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      `Expand-Archive -LiteralPath "${zipPath}" -DestinationPath "${tmp}" -Force`,
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', unpackScript,
+      '-Zip', zipPath, '-Dest', tmp,
     ], { encoding: 'utf8', timeout: 180000, windowsHide: true });
     if (r.error) throw r.error;
     if (r.status !== 0) {
@@ -820,13 +1102,24 @@ async function handleTemplatesInstall(req, res) {
       return;
     }
     const installed = [];
+    const overwritten = [];
     for (const t of found) {
       const target = path.join(root, t.vendor, t.name, t.version);
+      // Ревью 3.6: перезапись существующей версии фиксируем — старые лишние
+      // файлы могут остаться вперемешку с новыми
+      if (fs.existsSync(target)) overwritten.push(target);
       await copyDirContents(t.dir, target);
       installed.push(target);
     }
-    console.log(`[cabinet] шаблон установлен: ${installed.join(', ')}`);
-    send(res, 200, { ok: true, installed });
+    console.log(`[cabinet] шаблон установлен: ${installed.join(', ')}${overwritten.length > 0 ? ` (перезаписаны: ${overwritten.join(', ')})` : ''}`);
+    send(res, 200, {
+      ok: true,
+      installed,
+      ...(overwritten.length > 0 ? {
+        overwritten,
+        message: `Версия шаблона уже существовала и была перезаписана (лишние старые файлы могли остаться): ${overwritten.join(', ')}`,
+      } : {}),
+    });
   } catch (err) {
     send(res, 500, { error: `Не удалось установить шаблон: ${err.message}` });
   } finally {
@@ -868,6 +1161,11 @@ async function apacheListenPort(httpdPath) {
 // Если Apache portable еще не работает — запустить httpd.exe скрыто
 async function ensureApacheRunning() {
   const settings = await readJson(SETTINGS_PATH);
+  // Ревью 4.3: автозапуск отключаем флагом autoStartApache=false в настройках
+  if (settings?.autoStartApache === false) {
+    console.log('[cabinet] Автозапуск Apache отключен в настройках');
+    return;
+  }
   const fromSettings = settings?.tools?.apache?.path;
   const httpdPath = fromSettings && fs.existsSync(fromSettings) ? fromSettings : DEFAULT_APACHE_HTTPD;
   if (!fs.existsSync(httpdPath)) {
@@ -879,7 +1177,12 @@ async function ensureApacheRunning() {
     console.log(`[cabinet] Apache portable уже работает на порту ${port}`);
     return;
   }
-  spawn(httpdPath, [], { cwd: path.dirname(httpdPath), detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  const httpd = spawn(httpdPath, [], { cwd: path.dirname(httpdPath), detached: true, stdio: 'ignore', windowsHide: true });
+  httpd.unref();
+  // Ревью 2.3: ошибка запуска не должна валить main-процесс
+  httpd.on('error', (err) => {
+    console.error(`[cabinet] не удалось запустить Apache portable: ${err.message}`);
+  });
   console.log(`[cabinet] Apache portable запущен (порт ${port > 0 ? port : '?'}), проверка через 3 с…`);
   setTimeout(() => {
     void probeTcpPort(port > 0 ? port : 8080).then((ok) => {
@@ -909,23 +1212,35 @@ function xmlSynonym(text) {
   return m ? decodeXmlEntities(m[1]).trim() : '';
 }
 
-// Свойства (Name/Version/Vendor/...) лежат в начале XML — хватает «головы» файла
+// Свойства (Name/Version/Vendor/...) лежат в начале XML — хватает «головы» файла.
+// Ревью 3.5: если в голове не нашелся <Properties> (файл огромный — много
+// подсистем/ФОпций), дочитываем файл целиком — иначе карточка молча показывала
+// «Конфигурация не определена».
 function parseMetadataHead(filePath) {
   const fd = fs.openSync(filePath, 'r');
+  let head = '';
   try {
     const buf = Buffer.alloc(262144);
     const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-    return buf.toString('utf8', 0, bytes).replace(/^\uFEFF/, '');
+    head = buf.toString('utf8', 0, bytes).replace(/^\uFEFF/, '');
   } finally {
     fs.closeSync(fd);
   }
+  if (!/<Properties>/.test(head)) {
+    try {
+      head = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    } catch { /* останется голова — хуже не станет */ }
+  }
+  return head;
 }
 
-// .dev.env проекта: строки KEY=VALUE (без внешних модулей)
+// .dev.env проекта: строки KEY=VALUE (без внешних модулей).
+// NB: Set-Content в PS 5.1 пишет UTF8 С BOM — без среза BOM первый ключ
+// молча не парсился (regex не брал \uFEFF-префикс).
 function parseDevEnvMap(projectDir) {
   const out = {};
   try {
-    const text = fs.readFileSync(path.join(projectDir, '.dev.env'), 'utf8');
+    const text = stripBom(fs.readFileSync(path.join(projectDir, '.dev.env'), 'utf8'));
     for (const line of text.split(/\r?\n/)) {
       const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
       if (m) out[m[1]] = m[2].trim();
@@ -1062,7 +1377,9 @@ async function handleProjectsOpen(req, res) {
     }
     // -r: если VS Code уже запущен, проект открывается в последнем активном окне
     // вместо нового окна/экземпляра
-    spawn(codePath, ['-r', entry.projectDir], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+    const code = spawn(codePath, ['-r', entry.projectDir], { detached: true, stdio: 'ignore', windowsHide: false });
+    code.unref();
+    code.on('error', (err) => console.error(`[cabinet] не удалось запустить VS Code: ${err.message}`)); // ревью 2.3
     send(res, 200, { ok: true });
     return;
   }
@@ -1127,7 +1444,9 @@ async function handleProjectsOpen(req, res) {
 
   // cwd — каталог проекта: crash-dump'ы 1cv8 пишутся в рабочий каталог
   // процесса и не должны засорять папку exe кабинета
-  spawn(binPath, args, { cwd: entry.projectDir, detached: true, stdio: 'ignore', windowsHide: false }).unref();
+  const proc = spawn(binPath, args, { cwd: entry.projectDir, detached: true, stdio: 'ignore', windowsHide: false });
+  proc.unref();
+  proc.on('error', (err) => console.error(`[cabinet] не удалось запустить 1cv8 (${mode}): ${err.message}`)); // ревью 2.3
   console.log(`[cabinet] ${mode}: ${binPath} (${arch})`);
   send(res, 200, { ok: true, mode, binPath, arch });
 }
@@ -1152,7 +1471,9 @@ async function handleProjectsCheckPublish(req, res) {
     };
     try {
       const u = new URL(url);
-      const rq = http.request(
+      // Ревью 3.4: https-публикации проверялись по http и всегда были «недоступна»
+      const reqModule = u.protocol === 'https:' ? require('https') : http;
+      const rq = reqModule.request(
         { host: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname + u.search, method: 'GET', timeout: 4000 },
         (resp) => {
           resp.resume(); // тело не нужно
@@ -1197,6 +1518,34 @@ async function handleDeployStatus(res, query) {
   });
 }
 
+// Ревью 4.1: список прогонов из runs\ — раньше монитор жил только в памяти
+// мастера (закрыл окно — потерял прогон). Данные и так лежат на диске.
+async function handleRunsList(res) {
+  const runsRoot = path.join(DEPLOY_ROOT, 'runs');
+  const out = [];
+  let entries;
+  try { entries = await fsp.readdir(runsRoot, { withFileTypes: true }); } catch { entries = []; }
+  for (const e of entries) {
+    if (!e.isDirectory() || !/^[a-f0-9]{32}$/.test(e.name)) continue;
+    const runDir = path.join(runsRoot, e.name);
+    const state = await readJson(path.join(runDir, 'state.json'));
+    const manifest = await readJson(path.join(runDir, 'manifest.json'));
+    out.push({
+      runId: e.name,
+      runDir,
+      name: String(manifest?.name ?? ''),
+      projectDir: String(manifest?.projectDir ?? ''),
+      status: String(state?.status ?? 'unknown'),
+      currentStep: String(state?.currentStep ?? ''),
+      error: String(state?.error ?? ''),
+      startedAt: String(state?.startedAt ?? manifest?.createdAt ?? ''),
+      finishedAt: String(state?.finishedAt ?? ''),
+    });
+  }
+  out.sort((a, b) => ((a.startedAt || '') < (b.startedAt || '') ? 1 : -1));
+  send(res, 200, { runs: out });
+}
+
 // ---------- статика ----------
 
 const MIME = {
@@ -1216,21 +1565,26 @@ const MIME = {
 async function serveStatic(res, urlPath) {
   const rel = !urlPath || urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const distFull = path.resolve(DIST_DIR);
-  let full = path.resolve(path.join(DIST_DIR, rel));
-  if (!full.toLowerCase().startsWith(distFull.toLowerCase())) {
+  const full = path.resolve(path.join(DIST_DIR, rel));
+  // Ревью 2.9: сравнение через path.relative с проверкой «..» — startsWith
+  // пропускал бы соседний каталог dist-other (защита не должна зависеть
+  // от нормализации URL)
+  const relCheck = path.relative(distFull, full);
+  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
     send(res, 404, { error: 'not found' });
     return;
   }
-  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+  let serve = full;
+  if (!fs.existsSync(serve) || !fs.statSync(serve).isFile()) {
     // SPA-фолбэк: путь без расширения отдаем как index.html
-    if (!/\.[A-Za-z0-9]+$/.test(rel)) full = path.join(DIST_DIR, 'index.html');
-    if (!fs.existsSync(full)) {
+    if (!/\.[A-Za-z0-9]+$/.test(rel)) serve = path.join(DIST_DIR, 'index.html');
+    if (!fs.existsSync(serve)) {
       send(res, 404, { error: 'dist не собран: npm.cmd run build' });
       return;
     }
   }
-  const ext = path.extname(full).toLowerCase();
-  const body = await fsp.readFile(full);
+  const ext = path.extname(serve).toLowerCase();
+  const body = await fsp.readFile(serve);
   res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
   res.end(body);
 }
@@ -1242,9 +1596,20 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   console.log(`[cabinet] ${req.method} ${p}`);
   try {
+    // Ревью 1.1: только свой Host/Origin; мутации требуют заголовок сессии.
+    // Токен раздается только своему origin (чужая страница не сможет
+    // прочитать ответ из-за отсутствия CORS-заголовков).
+    if (!originAllowed(req) || !hostAllowed(req)) {
+      return send(res, 403, { error: 'Недопустимый Origin/Host' });
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers['x-cabinet-session'] !== SESSION_TOKEN) {
+      return send(res, 403, { error: 'Нет заголовка сессии X-Cabinet-Session' });
+    }
+    if (p === '/api/session-token' && req.method === 'GET') return send(res, 200, { token: SESSION_TOKEN });
     if (p === '/api/settings' && req.method === 'GET') return await handleSettingsGet(res);
     if (p === '/api/settings' && req.method === 'PUT') return await handleSettingsPut(req, res);
     if (p === '/api/tools/check' && req.method === 'POST') return await handleToolsCheck(req, res);
+    if (p === '/api/tools/port-check' && req.method === 'POST') return await handlePortCheck(req, res);
     if (p === '/api/tools/detect' && req.method === 'POST') return await handleToolsDetect(req, res);
     if (p === '/api/tools/browse' && req.method === 'POST') return await handleToolsBrowse(req, res);
     if (p === '/api/platforms' && req.method === 'GET') return await handlePlatforms(res);
@@ -1254,6 +1619,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/login' && req.method === 'POST') return await handleLogin(req, res);
     if (p === '/api/deploy' && req.method === 'POST') return await handleDeploy(req, res);
     if (p === '/api/deploy/status' && req.method === 'GET') return await handleDeployStatus(res, url.searchParams);
+    if (p === '/api/runs' && req.method === 'GET') return await handleRunsList(res);
     if (p === '/api/projects' && req.method === 'GET') return await handleProjects(res);
     if (p === '/api/projects/delete' && req.method === 'POST') return await handleProjectsDelete(req, res);
     if (p === '/api/projects/rename' && req.method === 'POST') return await handleProjectsRename(req, res);
@@ -1331,6 +1697,9 @@ if (!gotLock) {
       // target=_blank и popup'ы внешнего сайта — в системный браузер
       mainWindow.webContents.setWindowOpenHandler(({ url }) => {
         if (url.startsWith(APP_ORIGIN)) return { action: 'allow' };
+        // Ревью 1.7: только http(s) — ms-settings:, file:// и кастомные
+        // протоколы не должны запускать системные обработчики
+        if (!/^https?:\/\//i.test(url)) return { action: 'deny' };
         shell.openExternal(url);
         return { action: 'deny' };
       });

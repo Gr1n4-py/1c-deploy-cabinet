@@ -3,7 +3,7 @@ import '../styles/wizard.css';
 import { apiGet, apiPost, type DeployResult, type DeployStatusResult, type PlatformsResult, type ToolBrowseResult } from '../api/client';
 import { navigate } from '../router';
 import { showToast } from '../components/toast';
-import { deployDraft, type DeployIbSource } from '../lib/deployDraft';
+import { deployDraft, resetDeployDraft, type DeployIbSource } from '../lib/deployDraft';
 
 interface WizardState {
   name: string;
@@ -146,6 +146,7 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
   let deployErrors: string[] = [];
   let done: DeployResult | null = null;
   let pollTimer: number | undefined;
+  let pollFailures = 0;
 
   function stopPoll(): void {
     if (pollTimer !== undefined) {
@@ -423,14 +424,8 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       const r = await apiGet<PlatformsResult>('/api/platforms');
       platforms = r.platforms;
       platformsLoadedOnce = true;
-      // По умолчанию — самая свежая платформа (список отсортирован по убыванию версий)
-      if (!state.platformVersion && platforms.length > 0) {
-        const p = platforms[0];
-        state.platformVersion = p.version;
-        state.platformBinPath = p.binPath;
-        state.ibcmdPath = p.ibcmdPath;
-      }
-      // По умолчанию — самая свежая платформа (список отсортирован по убыванию версий)
+      // По умолчанию — самая свежая платформа (список отсортирован по убыванию версий).
+      // Ревью 2.11: блок был продублирован copy-paste — оставлен один.
       if (!state.platformVersion && platforms.length > 0) {
         const p = platforms[0];
         state.platformVersion = p.version;
@@ -549,6 +544,36 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
         placeholder: '8080',
         hint: 'Порт portable Apache, больше 1024.',
       }));
+      // Ревью 4.2: занятость порта проверяем заранее, в мастере, а не падением
+      // шага 09 публикации через полчаса
+      const portInput = fieldInputs.get('publishPort');
+      if (portInput) {
+        const portStatus = document.createElement('div');
+        portStatus.className = 'wfield-hint';
+        const portWrap = portInput.closest('.wfield');
+        if (portWrap) portWrap.appendChild(portStatus);
+        let portTimer: number | undefined;
+        const checkPort = (): void => {
+          window.clearTimeout(portTimer);
+          const raw = state.publishPort.trim();
+          if (!/^\d+$/.test(raw) || Number(raw) < 1025 || Number(raw) > 65535) {
+            portStatus.textContent = '';
+            return;
+          }
+          portTimer = window.setTimeout(() => {
+            portStatus.textContent = 'Проверяю занятость порта…';
+            void apiPost<{ port: number; busy: boolean }>('/api/tools/port-check', { port: Number(raw) }, 4000)
+              .then((r) => {
+                portStatus.textContent = r.busy
+                  ? `Порт ${r.port} уже занят другим процессом — выберите другой порт.`
+                  : `Порт ${r.port} свободен.`;
+              })
+              .catch(() => { portStatus.textContent = ''; });
+          }, 600);
+        };
+        portInput.addEventListener('input', checkPort);
+        checkPort();
+      }
       body.appendChild(textField('Каталог Apache', 'apacheDir', {
         required: true,
         placeholder: 'C:\\1C_Bases\\AI\\tools\\apache_portable\\Apache24',
@@ -745,6 +770,8 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       ['11-bsl-analyzer', 'bsl-analyzer'],
       ['12-platform-context', 'Справочник платформы'],
       ['13-mcp-config', 'MCP-конфиг проекта'],
+      // Ревью 2.6: регистрация в реестре стала шагом 14-registry (best-effort)
+      ['14-registry', 'Регистрация в реестре проектов'],
     ];
 
     function renderRows(latest: Record<string, { phase: string; detail: string }>): void {
@@ -803,6 +830,11 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       if (!page.isConnected) { stopPoll(); return; }
       try {
         const s = await apiGet<DeployStatusResult>(`/api/deploy/status?runId=${encodeURIComponent(done.runId)}`);
+        pollFailures = 0;
+        if (errBox.dataset.lost) {
+          delete errBox.dataset.lost;
+          errBox.textContent = '';
+        }
         const latest: Record<string, { phase: string; detail: string }> = {};
         for (const e of s.events) latest[e.step] = { phase: e.phase, detail: e.detail };
         renderRows(latest);
@@ -829,7 +861,16 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
           renderFinal('error', s.error || '');
         }
       } catch {
-        // повторим на следующем тике
+        // Ревью 2.4: молчаливый вечный спиннер при потере бэкенда — после
+        // нескольких неудач показываем понятную плашку, прогон продолжается
+        pollFailures++;
+        if (pollFailures >= 4) {
+          errBox.dataset.lost = '1';
+          errBox.textContent =
+            `Связь с приложением потеряна (проверок не прошло: ${pollFailures}). ` +
+            `Сам прогон продолжается — каталог прогона: ${done?.runDir ?? ''}. ` +
+            'После восстановления связи монитор обновится сам.';
+        }
       }
     }
 
@@ -937,6 +978,18 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
     updateFooter();
     try {
       done = await apiPost<DeployResult>('/api/deploy', buildManifest());
+      // Ревью 2.12: сброс черновика после успешного старта — иначе повторный
+      // заход по хэшу #/new-project открывал мастер со старым выбором источника
+      resetDeployDraft();
+      // Ревью 2.4/4.1: последний прогон — для «вернуться к монитору» и истории
+      try {
+        localStorage.setItem('cabinet_lastRun', JSON.stringify({
+          runId: done.runId,
+          runDir: done.runDir,
+          name: state.name,
+          startedAt: new Date().toISOString(),
+        }));
+      } catch { /* localStorage недоступен — не критично */ }
       showToast('Развертка создана');
     } catch (err) {
       const data = (err as { data?: { code?: string; errors?: string[]; projectDir?: string } }).data;

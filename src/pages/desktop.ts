@@ -7,6 +7,7 @@ import designerIconUrl from '../assets/designer.png';
 import enterpriseIconUrl from '../assets/enterprise.png';
 import { createTopBar } from '../components/topbar';
 import { renderIbSourcePicker } from '../components/ibSourcePicker';
+import { renderRunsTab } from '../components/runsList';
 import { clearLastUser, getLastUserName } from '../lib/storage';
 import { apiGet, apiPost, type ProjectInfo, type ProjectRecord } from '../api/client';
 import { navigate } from '../router';
@@ -23,7 +24,7 @@ const PEN_SVG =
 const VSCODE_SVG =
   '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M23.15 2.587 18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .325 8.74L3.899 12 .325 15.26a1 1 0 0 0 .002 1.479L1.65 17.94c.34.29.84.33 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zM17.998 17.448 10.826 12l7.178-5.448v10.896z"/></svg>';
 
-type TabId = 'projects' | 'new' | 'glasha' | 'rework';
+type TabId = 'projects' | 'new' | 'runs' | 'glasha' | 'rework';
 
 interface SideTab {
   id: TabId;
@@ -36,6 +37,7 @@ interface SideTab {
 const SIDEBAR_TABS: SideTab[] = [
   { id: 'projects', title: 'Мои проекты' },
   { id: 'new', title: 'Добавить новый проект', badge: '+' },
+  { id: 'runs', title: 'Прогоны' },
   { id: 'glasha', title: 'Глаша' },
   { id: 'rework', title: 'База доработок', disabled: true, note: '*в разработке' },
 ];
@@ -112,6 +114,11 @@ export function renderDesktopPage(app: HTMLElement): void {
         panel.appendChild(sub);
         renderIbSourcePicker(panel, () => navigate('new-project'));
         content.appendChild(panel);
+        return;
+      }
+      case 'runs': {
+        // Ревью 4.1: история и живой статус прогонов (runs\)
+        content.appendChild(renderRunsTab());
         return;
       }
       case 'glasha': {

@@ -10,24 +10,31 @@
 
 | Слой | Технология |
 |---|---|
-| Frontend | TypeScript + Vite (vanilla, без фреймворка) |
-| Backend (этап 1) | PowerShell 5.1 + Pode, localhost, без прав администратора |
-| Данные | Файлы проекта: `data/users.json`, `data/registry.json` (сейчас — localStorage прототипа) |
+| UI-оболочка | Electron (BrowserWindow, локальный HTTP-сервер на 127.0.0.1:8181) |
+| Frontend | TypeScript + Vite (vanilla, без фреймворка), раздается тем же сервером |
+| Backend API | Node (electron/main.cjs): REST на 127.0.0.1:8181, без внешних модулей |
+| Runner деплоя | PowerShell 5.1 (`runner/runner.ps1` + `runner/Modules/Core-*.psm1`), идемпотентные шаги, JSONL-события |
+| Данные | Файлы: `registry.json` (реестр проектов), `%LOCALAPPDATA%\1c-deploy-cabinet\` (settings/users), `runs\` (прогоны) |
+
+Историческое: PS-бэкенд `backend/server.ps1` (Pode-этап) перенесен в
+`docs/legacy/backend/` — не развивается, не запускать (устаревший API на 8180).
 
 ## Структура
 
 ```
-index.html            — каркас (только #app + точка входа)
+index.html            — каркас (только #app + точка входа, CSP-мета)
+electron/main.cjs     — main-процесс Electron: API + статика dist/, spawn runner'а
 src/
   main.ts             — регистрация маршрутов, запуск роутера
   router.ts           — минимальный hash-роутер
   types.ts            — общие типы (контракты данных)
-  lib/storage.ts      — хранилище прототипа (localStorage) -> заменяется на api/
-  pages/              — страницы: login, desktop (новая страница = новый модуль + registerRoute)
-  components/         — переиспользуемые блоки: topbar, toast
+  api/client.ts       — клиент API (сессионный заголовок мутаций)
+  lib/                — settings, storage (фолбэк), deployDraft
+  pages/              — login, desktop, settings, newProject (мастер + монитор)
+  components/         — topbar, toast, ibSourcePicker, runsList (прогоны)
   styles/             — tokens.css (дизайн-токены), base.css, стили по компонентам/страницам
-  api/                — обёртки над будущим Pode-API
-docs/decisions.md     — контекст проекта, решения D1–D9, дорожная карта
+runner/               — этап 0: runner.ps1 + Modules/Core-*.psm1 (шаги деплоя)
+docs/                 — decisions.md (решения), functionality.md (как сейчас), legacy/
 prototype-legacy/     — исторический одностраничный прототип (до рефакторинга)
 ```
 

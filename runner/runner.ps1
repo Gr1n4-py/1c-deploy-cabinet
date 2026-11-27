@@ -127,9 +127,14 @@ New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 
 $script:StepsState = @{}
 $script:Results = @{}
+# Ревью 2.14: последний содержательный detail шага — финальное success-событие
+# Invoke-Step не должно затирать информативный итог («ИБ создана и .dt
+# восстановлен: …») голым «готово за mm:ss».
+$script:StepDetails = @{}
 
 Set-StepEventSink -Sink {
     param($e)
+    $script:StepDetails[$e.step] = [string]$e.detail
     $line = [pscustomobject]@{
         ts     = $e.ts
         step   = $e.step
@@ -154,6 +159,20 @@ function Save-State {
     [System.IO.File]::WriteAllText($statePath, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+# Ревью 2.7: снимаем deploy.lock этого прогона (кабинет ставит его при старте;
+# если runner убит — lock протухает по мертвому PID в кабинете)
+function Clear-DeployLock {
+    try {
+        $lockPath = Join-Path (Split-Path -Parent $runDir) 'deploy.lock'
+        if (Test-Path -LiteralPath $lockPath) {
+            $lock = Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ([string]$lock.runId -eq [string](Get-ManifestValue 'runId')) {
+                Remove-Item -LiteralPath $lockPath -Force
+            }
+        }
+    } catch { }
+}
+
 function Invoke-Step {
     param([string]$Id, [string]$Title, [scriptblock]$Action)
     Write-StepEvent -Step $Id -Phase 'start' -Detail $Title
@@ -161,7 +180,14 @@ function Invoke-Step {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         & $Action
-        Write-StepEvent -Step $Id -Phase 'success' -Detail ("готово за " + $sw.Elapsed.ToString('mm\:ss'))
+        # Ревью 2.14: добавляем содержательный итог шага к «готово за mm:ss»
+        $finalDetail = "готово за " + $sw.Elapsed.ToString('mm\:ss')
+        $lastDetail = ''
+        if ($script:StepDetails.ContainsKey($Id)) { $lastDetail = $script:StepDetails[$Id] }
+        if ($lastDetail -and $lastDetail -ne $Title) {
+            $finalDetail = "$finalDetail — $lastDetail"
+        }
+        Write-StepEvent -Step $Id -Phase 'success' -Detail $finalDetail
         $script:StepsState[$Id] = 'success'
     }
     catch {
@@ -393,41 +419,69 @@ try {
 
     Write-BslLog 'Развертка контура для разработки завершена (runner, часть 1 этапа 0)'
 
-    # Реестр проектов (D7): добавляем/обновляем запись о проекте
-    $registryPath = Join-Path 'C:\1C_Bases\AI' 'registry.json'
-    $registry = $null
-    try { $registry = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $registry = $null }
-    if ($null -eq $registry) { $registry = [pscustomobject]@{ projects = @() } }
-    if (-not $registry.PSObject.Properties['projects']) {
-        $registry | Add-Member -NotePropertyName 'projects' -NotePropertyValue @()
-    }
-    $projects = @($registry.projects)
-    $existing = $projects | Where-Object { $_.projectDir -ieq $projectDir } | Select-Object -First 1
-    $now = (Get-Date).ToString('o')
-    if ($existing) {
-        $existing.publishUrl = [string]$script:PublishUrl
-        $existing.lastDeployAt = $now
-        if (-not $existing.PSObject.Properties['kind']) {
-            $existing | Add-Member -NotePropertyName 'kind' -NotePropertyValue $ibKind
+    # Реестр проектов (D7): добавляем/обновляем запись о проекте.
+    # Ревью 2.6: best-effort — сбой регистрации не превращает успешный деплой
+    # в ошибку; шаг 14-registry показывает результат в мониторе.
+    Write-StepEvent -Step '14-registry' -Phase 'start' -Detail 'Регистрация проекта в реестре'
+    try {
+        $registryPath = Join-Path 'C:\1C_Bases\AI' 'registry.json'
+        $registry = $null
+        if (Test-Path -LiteralPath $registryPath) {
+            # Ревью: битый/залоченный реестр НЕ перезаписываем с нуля —
+            # иначе потеряются все остальные проекты
+            try { $registry = Get-Content -LiteralPath $registryPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $registry = $null }
+            if ($null -eq $registry) {
+                throw "файл реестра $registryPath не читается — запись пропущена, чтобы не затереть существующие проекты"
+            }
         }
-        else { $existing.kind = $ibKind }
-    }
-    else {
-        $entry = [pscustomobject]@{
-            name        = $name
-            projectDir  = $projectDir
-            kind        = $ibKind
-            createdAt   = $now
-            lastDeployAt = $now
-            publishUrl  = [string]$script:PublishUrl
+        if ($null -eq $registry) { $registry = [pscustomobject]@{ projects = @() } }
+        if (-not $registry.PSObject.Properties['projects']) {
+            $registry | Add-Member -NotePropertyName 'projects' -NotePropertyValue @()
         }
-        $registry.projects = @($projects) + $entry
+        $projects = @($registry.projects)
+        $existing = $projects | Where-Object { $_.projectDir -ieq $projectDir } | Select-Object -First 1
+        $now = (Get-Date).ToString('o')
+        if ($existing) {
+            $existing.publishUrl = [string]$script:PublishUrl
+            $existing.lastDeployAt = $now
+            if (-not $existing.PSObject.Properties['kind']) {
+                $existing | Add-Member -NotePropertyName 'kind' -NotePropertyValue $ibKind
+            }
+            else { $existing.kind = $ibKind }
+        }
+        else {
+            $entry = [pscustomobject]@{
+                name        = $name
+                projectDir  = $projectDir
+                kind        = $ibKind
+                createdAt   = $now
+                lastDeployAt = $now
+                publishUrl  = [string]$script:PublishUrl
+            }
+            $registry.projects = @($projects) + $entry
+        }
+        $regJson = $registry | ConvertTo-Json -Depth 10
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        # Ревью 2.1: файл может быть занят кабинетом в момент атомарной замены —
+        # несколько ретраев на IOException
+        for ($regAttempt = 1; $regAttempt -le 5; $regAttempt++) {
+            try {
+                [System.IO.File]::WriteAllText($registryPath, $regJson, $utf8NoBom)
+                break
+            }
+            catch [System.IO.IOException] {
+                if ($regAttempt -ge 5) { throw }
+                Start-Sleep -Milliseconds (200 * $regAttempt)
+            }
+        }
+        Write-StepEvent -Step '14-registry' -Phase 'success' -Detail "Проект зарегистрирован: $projectDir"
     }
-    $regJson = $registry | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($registryPath, $regJson, (New-Object System.Text.UTF8Encoding($false)))
-    Write-StepEvent -Step 'registry' -Phase 'success' -Detail "Проект зарегистрирован: $projectDir"
+    catch {
+        Write-StepEvent -Step '14-registry' -Phase 'error' -Detail ("Реестр не обновлен (деплой при этом успешен): " + $_.Exception.Message)
+    }
 
     Save-State -Status 'success'
+    Clear-DeployLock
     Write-Host ''
     Write-Host "  Прогон завершен успешно. Project: $projectDir" -ForegroundColor Green
     if ($script:PublishUrl) {
@@ -438,6 +492,7 @@ try {
 catch {
     $msg = $_.Exception.Message
     Save-State -Status 'error' -Error $msg
+    Clear-DeployLock
     Write-Host ''
     Write-Host "  РАЗВЕРТКА ПРЕРВАНА: $msg" -ForegroundColor Red
     exit 1

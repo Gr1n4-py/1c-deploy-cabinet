@@ -7,7 +7,6 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "backend": "powershell -NoProfile -ExecutionPolicy Bypass -File backend/server.ps1",
     "app": "electron .",
     "app:build": "npm run build && electron-builder --win",
     "build": "tsc --noEmit && vite build",

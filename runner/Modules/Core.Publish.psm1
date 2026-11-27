@@ -62,6 +62,23 @@ function Publish-CoreApache {
     $publishDir = Join-Path $ProjectDir 'build\publish'
     New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
     $publishDirFwd = Convert-ToApachePath $publishDir
+    # Ревью 2.16: два проекта с одинаковым именем листовой папки (или оба с
+    # не-ASCII именами, сводящимися к «_») получали одинаковые Alias/BlockId —
+    # блоки перезаписывали друг друга. Проверяем занятость vdir другим каталогом.
+    $pubConfCheck = Join-Path $ApacheDir 'conf\1c-publications.conf'
+    if (Test-Path -LiteralPath $pubConfCheck) {
+        $existing = [regex]::Match([System.IO.File]::ReadAllText($pubConfCheck),
+            '(?m)^\s*Alias\s+"/' + [regex]::Escape($vdirName) + '"\s+"([^"]+)"')
+        if ($existing.Success) {
+            $existingDir = $existing.Groups[1].Value.TrimEnd('/').ToLowerInvariant()
+            $thisDir = $publishDirFwd.TrimEnd('/').ToLowerInvariant()
+            if ($existingDir -ne $thisDir) {
+                throw ("Виртуальный каталог '/$vdirName' уже занят другой публикацией ($($existing.Groups[1].Value)). " +
+                    "Проекты с одинаковым именем папки конфликтуют за один Alias — переименуйте папку проекта " +
+                    "или удалите чужой блок из conf/1c-publications.conf")
+            }
+        }
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     $wsapDll = Join-Path $PlatformDir 'bin\wsap24.dll'
@@ -110,7 +127,9 @@ function Publish-CoreApache {
     # 3. default.vrd: HTTP-сервисы публикуются по умолчанию (включая расширения);
     #    при наличии пользователя ИБ серверные учетные данные — Usr/Pwd внутри ib
     $vrdPath = Join-Path $publishDir 'default.vrd'
-    $ibAttr = 'File=&quot;' + $IbPath + '&quot;;'
+    # Ревью 1.9: IbPath экранируется как XML-атрибут (путь с & ломал .vrd молча)
+    $escIbPath = [System.Security.SecurityElement]::Escape($IbPath)
+    $ibAttr = 'File=&quot;' + $escIbPath + '&quot;;'
     $authLine = ''
     if ($DbUser) {
         $escUser = [System.Security.SecurityElement]::Escape($DbUser)

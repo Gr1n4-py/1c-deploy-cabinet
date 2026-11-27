@@ -1,7 +1,7 @@
 /**
- * Клиент API кабинета (бэкенд — backend/server.ps1, docs/decisions.md, D8).
- * В дев-режиме /api проксируется Vite на 127.0.0.1:8180; в проде API и статика
- * на одном origin. Ошибки не глотаются: страницы решают, как показать сбой.
+ * Клиент API кабинета (бэкенд — HTTP-сервер внутри electron/main.cjs на
+ * 127.0.0.1:8181). В дев-режиме /api проксируется Vite на 8181; в проде API и
+ * статика на одном origin. Ошибки не глотаются: страницы решают, как показать сбой.
  */
 
 export class ApiError extends Error {
@@ -20,13 +20,55 @@ export class ApiError extends Error {
   }
 }
 
+// Токен сессии мутаций (ревью 1.1): бэкенд требует заголовок X-Cabinet-Session
+// на POST/PUT. Токен раздается только своему origin, чужая страница не может
+// ни установить кастомный заголовок (preflight отклоняется), ни прочитать ответ.
+let sessionToken: string | null = null;
+let sessionTokenPromise: Promise<string | null> | null = null;
+
+async function loadSessionToken(): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch('/api/session-token', { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { token?: unknown };
+    return typeof data.token === 'string' ? data.token : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function getSessionToken(): Promise<string | null> {
+  if (sessionToken) return Promise.resolve(sessionToken);
+  if (!sessionTokenPromise) {
+    sessionTokenPromise = loadSessionToken().then((t) => {
+      if (t) {
+        sessionToken = t;
+      } else {
+        sessionTokenPromise = null; // не удалось — попробовать при следующем запросе
+      }
+      return t;
+    });
+  }
+  return sessionTokenPromise;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, timeoutMs = 30000): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET') {
+    const token = await getSessionToken();
+    if (token) headers['X-Cabinet-Session'] = token;
+  }
   try {
     const res = await fetch(path, {
       method,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });

@@ -10,6 +10,8 @@ import { showToast } from '../components/toast';
 interface ServerSettings {
   version?: number;
   tools?: Partial<Record<string, { path?: string }>>;
+  /** Ревью 4.3: автозапуск portable Apache при старте кабинета (по умолч. вкл). */
+  autoStartApache?: boolean;
 }
 
 /** Состояние строки инструмента: элементы и дебаунс проверки пути. */
@@ -34,6 +36,10 @@ export function renderSettingsPage(app: HTMLElement): void {
         Изменения применяются кнопкой «Сохранить настройки».
       </p>
       <div data-ref="sections"></div>
+      <label class="settings-check">
+        <input type="checkbox" data-ref="auto-start-apache" />
+        <span>Запускать portable Apache автоматически при старте кабинета</span>
+      </label>
       <div class="settings-footer">
         <button class="back-btn" data-ref="settings-back" type="button">Закрыть</button>
         <button class="save-btn" data-ref="settings-save" type="button" disabled>Сохранить настройки</button>
@@ -61,8 +67,9 @@ export function renderSettingsPage(app: HTMLElement): void {
   function wrapPaths(paths: Partial<Record<ToolId, string>>): { tools: Record<string, { path: string }> } {
     const tools: Record<string, { path: string }> = {};
     (Object.keys(paths) as string[]).forEach((id) => {
-      const p = paths[id as ToolId] ?? '';
-      if (p) tools[id] = { path: p };
+      // Ревью 2.19: очищенный путь шлем явной пустой строкой — пропуск пустых
+      // оставлял в хранилище старое значение («в UI пусто, в хранилище путь»)
+      tools[id] = { path: paths[id as ToolId] ?? '' };
     });
     return { tools };
   }
@@ -129,9 +136,10 @@ export function renderSettingsPage(app: HTMLElement): void {
     draft.forEach((path, id) => {
       paths[id] = path;
     });
+    const autoStart = page.querySelector<HTMLInputElement>('[data-ref="auto-start-apache"]');
     if (backendOnline) {
       try {
-        await apiPut('/api/settings', { version: 1, ...wrapPaths(paths) });
+        await apiPut('/api/settings', { version: 1, autoStartApache: autoStart?.checked ?? true, ...wrapPaths(paths) });
       } catch {
         saveToolPaths(paths);
         showToast('Сохранено локально — бэкенд недоступен', 'warn');
@@ -150,12 +158,20 @@ export function renderSettingsPage(app: HTMLElement): void {
     void save();
   });
 
+  // Ревью 4.3: изменение флага автозапуска включает кнопку сохранения
+  const autoStartInput = page.querySelector<HTMLInputElement>('[data-ref="auto-start-apache"]');
+  autoStartInput?.addEventListener('change', markDirty);
+
   // ---------- загрузка с бэкенда ----------
 
   async function initFromBackend(): Promise<void> {
     try {
       const server = await apiGet<ServerSettings>('/api/settings');
       backendOnline = true;
+
+      // Ревью 4.3: флаг автозапуска Apache
+      const autoStart = page.querySelector<HTMLInputElement>('[data-ref="auto-start-apache"]');
+      if (autoStart) autoStart.checked = server.autoStartApache !== false;
 
       const serverTools = server.tools ?? {};
       const serverIds = Object.keys(serverTools);

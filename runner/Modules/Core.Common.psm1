@@ -52,6 +52,20 @@ function Write-BslLog {
     }
 }
 
+# Маскирует секреты (пароль ИБ) в тексте командных строк и хвостов логов
+# перед выводом (ревью 1.4): пароль не должен попадать в runner-console.log
+# и build\*.log бессрочно.
+function Hide-CoreSecrets {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $masked = $Text -replace '--password[= ]("[^"]*"|\S+)', '--password=***'
+    $masked = $masked -replace '-db-password[= ]("[^"]*"|\S+)', '-db-password ***'
+    # 1cv8: /P"пароль" и /P пароль (с пробелом — чтобы не задеть «HTTP/Password»)
+    $masked = $masked -replace '/P[ ]("[^"]*"|\S+)', '/P ***'
+    $masked = $masked -replace '/P"[^"]*"', '/P ***'
+    return $masked
+}
+
 function Test-PathOrFail {
     param([string]$Path, [string]$What)
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -82,6 +96,9 @@ function Invoke-CoreProcess {
     $argList = ($CmdLine[1..($CmdLine.Count - 1)] | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
     $proc = Start-Process -FilePath $CmdLine[0] -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
     try {
+        # Ревью 2.15: progress-событие раз в секунду раздувало steps.jsonl
+        # (часовой дамп = ~3600 событий) — пишем только при смене detail
+        $lastDetailSent = ''
         while (-not $proc.HasExited) {
             $proc | Wait-Process -Timeout 1 -ErrorAction SilentlyContinue | Out-Null
             $obj = ''
@@ -92,7 +109,10 @@ function Invoke-CoreProcess {
             }
             $elapsed = $sw.Elapsed.ToString('mm\:ss')
             $detail = if ($obj) { "$obj ($elapsed)" } else { "выполняется ($elapsed)" }
-            if ($Step) { Write-StepProgress -Step $Step -Detail $detail }
+            if ($Step -and $detail -ne $lastDetailSent) {
+                $lastDetailSent = $detail
+                Write-StepProgress -Step $Step -Detail $detail
+            }
         }
         return $proc.ExitCode
     }
@@ -118,7 +138,7 @@ function Assert-CoreProcessSuccess {
                 $tails += (Get-Content -LiteralPath $f -Tail 20 -ErrorAction SilentlyContinue) -join ' | '
             }
         }
-        throw "$ErrorLabel завершился с ошибкой (код $exitCode). Подробности в $stdoutPath / $stderrPath. Хвост: $($tails -join ' ')"
+        throw (Hide-CoreSecrets "$ErrorLabel завершился с ошибкой (код $exitCode). Подробности в $stdoutPath / $stderrPath. Хвост: $($tails -join ' ')")
     }
 }
 
@@ -134,7 +154,7 @@ function Invoke-CoreIbcmd {
         [string]$Step = ''
     )
     $cmdLine = @($Ibcmd) + $Arguments
-    Write-Host "    > $($cmdLine -join ' ')" -ForegroundColor DarkGray
+    Write-Host "    > $(Hide-CoreSecrets ($cmdLine -join ' '))" -ForegroundColor DarkGray
     $exitCode = Invoke-CoreProcess -CmdLine $cmdLine -LogPath $LogPath -Title $Title -Step $Step
     Assert-CoreProcessSuccess -ExitCode $exitCode -LogPath $LogPath -ErrorLabel $ErrorLabel
 }
@@ -149,6 +169,9 @@ function Copy-DirectorySafe {
 }
 
 # Точечный патч значения KEY=VALUE в .dev.env (перенос Set-DevEnvValue).
+# Ревью 2.13: если ключ был закомментирован (# KEY=...), прежний regex сохранял
+# «#» и значение фактически не применялось. Теперь закомментированная строка
+# заменяется активной (раскомментируется).
 function Set-DevEnvValue {
     param(
         [string]$Path,
@@ -156,10 +179,10 @@ function Set-DevEnvValue {
         [string]$Value
     )
     $content = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-    $pattern = "(?m)^[ \t]*(#?[ \t]*)$([regex]::Escape($Key))[ \t]*=[^\r\n]*"
+    $pattern = "(?m)^[ \t]*#?[ \t]*$([regex]::Escape($Key))[ \t]*=[^\r\n]*"
     $m = [regex]::Match($content, $pattern)
     if ($m.Success) {
-        $content = $content.Remove($m.Index, $m.Length).Insert($m.Index, $m.Groups[1].Value + "$Key=$Value")
+        $content = $content.Remove($m.Index, $m.Length).Insert($m.Index, "$Key=$Value")
     }
     else {
         $content = $content.TrimEnd([char[]]@("`r", "`n")) + "`r`n$Key=$Value`r`n"

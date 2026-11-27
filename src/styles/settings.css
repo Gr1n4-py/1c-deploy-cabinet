@@ -176,3 +176,22 @@
   cursor: default;
   border: 1px solid var(--border);
 }
+
+/* Чекбокс настроек (автозапуск Apache) */
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+  color: var(--text-primary, #dfe6f1);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.settings-check input {
+  accent-color: #4f8cff;
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}

@@ -278,10 +278,10 @@ function Export-CoreServerDump {
                 try { $proc.Kill() } catch { }
                 Start-Sleep -Seconds 2
                 $tail = ((Get-Content -LiteralPath $outFilePath -Tail 10 -ErrorAction SilentlyContinue) -join ' | ')
-                throw ("Выгрузка ${label} прервана по бездействию: Конфигуратор более $IdleWatchSec секунд не писал журнал и файлы — " +
+                throw (Hide-CoreSecrets ("Выгрузка ${label} прервана по бездействию: Конфигуратор более $IdleWatchSec секунд не писал журнал и файлы — " +
                     "вероятно, процесс ждет скрытый диалог (подключение, лицензия, подтверждение). " +
                     "Проверьте выгрузку вручную в видимом окне Конфигуратора: `"$DesignerExe`" DESIGNER /IBConnectionString '$conn' /N '$DbUser' /DumpConfigToFiles '$target'. " +
-                    "Журнал: $outFilePath. Хвост: $tail")
+                    "Журнал: $outFilePath. Хвост: $tail"))
             }
         }
     }
@@ -290,7 +290,7 @@ function Export-CoreServerDump {
         if (Test-Path -LiteralPath $outFilePath) {
             $tail = ((Get-Content -LiteralPath $outFilePath -Tail 20 -ErrorAction SilentlyContinue) -join ' | ')
         }
-        throw "Пакетный Конфигуратор не смог выгрузить ${label} (код $($proc.ExitCode)). Журнал: $outFilePath. Хвост: $tail"
+        throw (Hide-CoreSecrets "Пакетный Конфигуратор не смог выгрузить ${label} (код $($proc.ExitCode)). Журнал: $outFilePath. Хвост: $tail")
     }
     if ($AllExtensions) {
         $cfeDirs = @(Get-ChildItem -LiteralPath $target -Directory -ErrorAction SilentlyContinue |

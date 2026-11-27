@@ -51,3 +51,21 @@ export const deployDraft: DeployDraft = {
     installMcpExt: true,
   },
 };
+
+/** Сброс черновика: после успешного старта прогона (ревью 2.12) — иначе
+ * повторный заход по хэшу #/new-project открывал мастер со старым выбором. */
+export function resetDeployDraft(): void {
+  deployDraft.ready = false;
+  deployDraft.ibSource = 'dt';
+  deployDraft.dtPath = '';
+  deployDraft.templatePath = '';
+  deployDraft.templateSourceFile = '';
+  deployDraft.existing = {
+    kind: 'file',
+    path: '',
+    srvr: '',
+    ref: '',
+    publishUrl: '',
+    installMcpExt: true,
+  };
+}
