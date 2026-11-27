@@ -21,13 +21,15 @@
 
 - Корень проекта и git-репозитория: `C:\1C_Bases\AI\cabinet`.
 - Репозиторий GitHub: `https://github.com/Gr1n4-py/1c-deploy-cabinet` (ветка `main`).
-- Коммиты от: `vadim_ai <vadim_ai@users.noreply.github.com>` (локальный git config, уже настроен).
+- Коммиты от: `vadim_ai` (личный email в репозиторий сознательно не пишется;
+  реальный адрес — только в локальном git config, уже настроен, см. agent-env.local.md).
 - **Node.js** — портативная копия v24:
-  `C:\Users\<пользователь Windows>\Desktop\<рабочая папка>\полезные обработки\ai\nodejs`
-  (перед командами добавлять в PATH сессии, не менять системный PATH).
+  путь зависит от машины (содержит личные каталоги, в git не пишется) —
+  см. `agent-env.local.md` в корне проекта; если файла нет, найдите каталог
+  по хвосту пути `полезные обработки\ai\nodejs` в профиле текущего пользователя.
+  Перед командами добавлять в PATH сессии, не менять системный PATH.
 - **npm вызывать как `npm.cmd`** — `npm.ps1` блокируется политикой выполнения PowerShell 5.1.
-- **git** — PortableGit:
-  `C:\Users\<пользователь Windows>\Desktop\<рабочая папка>\полезные обработки\ai\PortableGit`.
+- **git** — PortableGit (путь — в `agent-env.local.md`).
 - **Учетные данные GitHub**: персональный токен (PAT) пользователя сохранен в
   **Windows Credential Manager** через встроенный helper `wincred`
   (repo-конфигурация: `credential.helper=wincred`). Обычные push спрашивать

@@ -39,14 +39,27 @@ interface WizardState {
 
 const STEP_TITLES = ['Проект', 'Платформа', 'Доступ и публикация', 'Компоненты и запуск'];
 
-/** Типовые конфигурации: логин/пароль ИБ для быстрой подстановки. */
-const IB_PRESETS = [
+/** Типовые конфигурации: логин/пароль ИБ для быстрой подстановки.
+ * Дефолт обезличен (2026-11-27): реальные логины не хранятся в коде репозитория.
+ * Свои пресеты задаются в настройках кабинета —
+ * %LOCALAPPDATA%\1c-deploy-cabinet\settings.json, ключ "ibPresets":
+ * массив объектов {"user": "...", "password": "...", "note": "..."}.
+ * Они подхватываются из GET /api/settings и существуют только на этой машине. */
+interface IbPreset {
+  user: string;
+  password: string;
+  note: string;
+}
+
+const DEFAULT_IB_PRESETS: IbPreset[] = [
   { user: 'Admin', password: '', note: 'Управление торговлей' },
-  { user: 'Администратор (директор)', password: '', note: 'Бухгалтерия предприятия' },
-  { user: 'Администратор (Системный программист)', password: '', note: 'Зарплата и управление персоналом' },
+  { user: 'Администратор', password: '', note: 'Бухгалтерия предприятия' },
+  { user: 'Администратор', password: '', note: 'Зарплата и управление персоналом' },
   { user: 'Администратор', password: '', note: 'Розница 3.0, УНФ' },
   { user: 'Администратор узла', password: '', note: 'Розница 2.3' },
 ];
+
+let ibPresets: IbPreset[] = DEFAULT_IB_PRESETS;
 
 /** Мастер новой развертки: шаги с валидацией, «Предыдущий/Следующий шаг».
  * Источник ИБ выбирается до мастера — на вкладке «Добавить новый проект»
@@ -92,7 +105,7 @@ export function renderNewProjectPage(app: HTMLElement): void {
   loading.innerHTML = '<div class="wizard-card"><div class="wizard-loading">Загрузка настроек…</div></div>';
   app.appendChild(loading);
 
-  void apiGet<{ tools?: Record<string, { path?: string }> }>('/api/settings')
+  void apiGet<{ tools?: Record<string, { path?: string }>; ibPresets?: unknown }>('/api/settings')
     .then((s) => {
       const tools = s.tools ?? {};
       const apache = tools.apache?.path ?? '';
@@ -103,6 +116,17 @@ export function renderNewProjectPage(app: HTMLElement): void {
       if (root && !state.projectDir) state.projectDir = root;
       const template = tools.templateDir?.path ?? '';
       if (template && !state.templateDir) state.templateDir = template;
+      // Свои пресеты логинов из настроек кабинета (ibPresets в settings.json)
+      if (Array.isArray(s.ibPresets)) {
+        const loaded = s.ibPresets
+          .filter((p): p is IbPreset => typeof p === 'object' && p !== null && typeof (p as IbPreset).user === 'string')
+          .map((p) => ({
+            user: p.user,
+            password: typeof p.password === 'string' ? p.password : '',
+            note: typeof p.note === 'string' ? p.note : '',
+          }));
+        if (loaded.length > 0) ibPresets = loaded;
+      }
     })
     .catch(() => { /* бэкенд недоступен — поля останутся пустыми */ })
     .finally(() => {
@@ -475,7 +499,7 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
     optNone.value = '';
     optNone.textContent = '— выбрать из списка —';
     sel.appendChild(optNone);
-    IB_PRESETS.forEach((preset, i) => {
+    ibPresets.forEach((preset, i) => {
       const o = document.createElement('option');
       o.value = String(i);
       o.textContent = `${preset.user} — ${preset.note}`;
@@ -492,8 +516,8 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
     sel.addEventListener('change', () => {
       if (state.noUsers) return;
       const idx = parseInt(sel.value, 10);
-      if (Number.isNaN(idx) || !IB_PRESETS[idx]) return;
-      const preset = IB_PRESETS[idx];
+      if (Number.isNaN(idx) || !ibPresets[idx]) return;
+      const preset = ibPresets[idx];
       state.dbUser = preset.user;
       state.dbPassword = preset.password;
       const userInput = fieldInputs.get('dbUser');

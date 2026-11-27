@@ -188,7 +188,12 @@ async function handleSettingsPut(req, res) {
     send(res, 400, { error: 'Ожидался JSON' });
     return;
   }
-  await writeJson(SETTINGS_PATH, body);
+  // Слияние с текущими настройками: страница настроек шлет только пути
+  // инструментов, прочие ключи (например ibPresets) не должны теряться.
+  const current = (await readJson(SETTINGS_PATH)) ?? {};
+  const merged = { ...current, ...body, version: 1 };
+  if (body.tools) merged.tools = { ...(current.tools ?? {}), ...body.tools };
+  await writeJson(SETTINGS_PATH, merged);
   send(res, 200, { ok: true });
 }
 

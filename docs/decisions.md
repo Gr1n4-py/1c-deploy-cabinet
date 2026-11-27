@@ -591,7 +591,7 @@ Job Runner (powershell.exe -File runner.ps1 -RunId ...)
 ### Как запускать разработку
 ```powershell
 # рабочая папка C:\1C_Bases\AI\cabinet
-$env:PATH = 'C:\Users\<пользователь Windows>\Desktop\<рабочая папка>\полезные обработки\ai\nodejs;' + $env:PATH
+$env:PATH = '<портативный Node, путь зависит от машины — см. agent-env.local.md>;' + $env:PATH
 npm.cmd run dev      # http://localhost:5173
 npm.cmd run build    # проверка перед каждым push
 ```
@@ -601,3 +601,20 @@ npm.cmd run build    # проверка перед каждым push
 Рефакторинг `C:\1C_Bases\AI\1c-deploy_new\deploy-new-1c-project-ru-publish.ps1` в PowerShell-модуль шагов
 (`Modules/Core`, таблица соответствия — п.5) + `runner.ps1` с JSON-манифестом и JSON-lines событиями.
 Требование: поведение деплоя не меняется (регрессия на реальном .dt). Затем Этап 1 — Pode + связка с этим фронтендом (`src/lib/storage.ts` заменяется на `src/api/`).
+
+## Обезличение личных данных (2026-11-27)
+
+Репозиторий публичный, поэтому личные данные не должны попадать в код и документацию.
+
+- Пресеты логинов ИБ мастера (IB_PRESETS в newProject.ts) содержали реальные ФИО
+  сотрудников — изъяты. Дефолтные пресеты обезличены; собственные наборы хранятся
+  ТОЛЬКО на машине пользователя: settings.json кабинета (%LOCALAPPDATA%\1c-deploy-cabinet),
+  ключ ibPresets (массив {user, password, note}). Мастер читает их из GET /api/settings.
+- PUT /api/settings теперь сливает body с текущими настройками (tools по-ключево),
+  чтобы сохранение путей со страницы настроек не стирало ibPresets.
+- Пути инструментов окружения (Node/PortableGit) и email автора коммитов убраны из
+  AGENTS.md, .kilo/command/build.md, docs/* — в плейсхолдеры со ссылкой на
+  gent-env.local.md (в .gitignore, существует только на машине).
+- Известное ограничение: старые коммиты git-истории содержат эти данные
+  (до обезличения). Полная очистка требует rewrite истории + force push — отдельное
+  согласованное решение, не выполнялось.
