@@ -185,13 +185,33 @@ export interface ProjectsResult {
   projects: ProjectRecord[];
 }
 
+/** Дескриптор подключения существующей ИБ (D12, поле existing манифеста). */
+export interface DeployExistingIb {
+  kind: 'file' | 'server';
+  /** Каталог файловой ИБ с 1Cv8.1CD (kind=file). */
+  path: string;
+  /** Адрес кластера 1С (kind=server). */
+  srvr: string;
+  /** Имя базы в кластере (kind=server). */
+  ref: string;
+  /** URL чужой публикации — для MCP и карточки (необязательно). */
+  publishUrl: string;
+  installMcpExt: boolean;
+  /** Публикация файловой ИБ в Apache — всегда true (проставляет мастер). */
+  publish: boolean;
+}
+
 export interface DeployManifest {
   name: string;
   projectDir: string;
   templateDir: string;
+  /** Режим источника базы: dt | template | existing (D12). */
+  ibSource: 'dt' | 'template' | 'existing';
   /** Источник базы: файл выгрузки .dt или 1Cv8.cf шаблона конфигурации (D13). */
   dtPath: string;
   templateCfPath?: string;
+  /** Дескриптор существующей ИБ (ibSource=existing). */
+  existing?: DeployExistingIb;
   platformVersion: string;
   platformBinPath: string;
   ibcmdPath: string;
@@ -204,4 +224,5 @@ export interface DeployManifest {
     bslAnalyzer: boolean;
     platformContext: boolean;
   };
+  noUsers?: boolean;
 }

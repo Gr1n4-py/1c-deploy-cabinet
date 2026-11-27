@@ -16,10 +16,10 @@ function Set-CoreKiloMcpEntry {
         try { $root = Get-Content -LiteralPath $kiloJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $root = $null }
     }
     if ($null -eq $root) {
-        $root = New-Object System.Management.Automation.PSCustomObject
+        $root = [pscustomobject]@{}
     }
     if (-not $root.PSObject.Properties['mcp']) {
-        $root | Add-Member -NotePropertyName 'mcp' -NotePropertyValue (New-Object System.Management.Automation.PSCustomObject)
+        $root | Add-Member -NotePropertyName 'mcp' -NotePropertyValue ([pscustomobject]@{})
     }
     $mcpObj = $root.PSObject.Properties['mcp'].Value
     $entry = [pscustomobject]@{
@@ -53,10 +53,10 @@ function Set-CoreKiloDataMcpLocal {
         try { $root = Get-Content -LiteralPath $kiloJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $root = $null }
     }
     if ($null -eq $root) {
-        $root = New-Object System.Management.Automation.PSCustomObject
+        $root = [pscustomobject]@{}
     }
     if (-not $root.PSObject.Properties['mcp']) {
-        $root | Add-Member -NotePropertyName 'mcp' -NotePropertyValue (New-Object System.Management.Automation.PSCustomObject)
+        $root | Add-Member -NotePropertyName 'mcp' -NotePropertyValue ([pscustomobject]@{})
     }
     $command = @($McpExePath, '-base', $ServiceBaseUrl)
     if ($DumpPath -and (Test-Path -LiteralPath (Join-Path $DumpPath 'Configuration.xml'))) {
@@ -108,11 +108,16 @@ function Disable-CoreKiloMcpServers {
 
 # Устанавливает расширение MCP_HTTPService: mcp-1c -install (через Конфигуратор,
 # объявляет MCP_ОсновнаяРоль ролью по умолчанию) + снятие безопасного режима
-# через ibcmd config extension update. Перенос раздела установки. Пропускается,
+# через ibcmd config extension update (только файловая ИБ — ibcmd к кластеру
+# не подключается; для серверной выдается предупреждение о ручном шаге).
+# Серверная ИБ: mcp-1c -install <srvr>\<ref> -server (D12). Пропускается,
 # если tools/mcp-1c неполон.
 function Install-CoreMcpExtension {
     param(
         [string]$IbPath,
+        [string]$IbKind = 'file',
+        [string]$IbSrvr = '',
+        [string]$IbRef = '',
         [string]$ProjectDir,
         [string]$PlatformDir,
         [string]$Ibcmd,
@@ -142,7 +147,12 @@ function Install-CoreMcpExtension {
     }
 
     $designerExe = Join-Path $PlatformDir 'bin\1cv8.exe'
-    $installArgs = @('-install', $IbPath, '-platform', $designerExe)
+    if ($IbKind -eq 'server') {
+        $installArgs = @('-install', ($IbSrvr + '\' + $IbRef), '-server', '-platform', $designerExe)
+    }
+    else {
+        $installArgs = @('-install', $IbPath, '-platform', $designerExe)
+    }
     if ($DbUser) {
         $installArgs += '-db-user'
         $installArgs += $DbUser
@@ -156,6 +166,16 @@ function Install-CoreMcpExtension {
         -LogPath (Join-Path $mcpLogDir 'mcp-cfe-install.log') `
         -Title 'Установка расширения MCP_HTTPService' `
         -ErrorLabel 'mcp-1c -install (расширение MCP_HTTPService)' -Step $Step
+
+    if ($IbKind -eq 'server') {
+        # ibcmd к кластеру не подключается — снять safe-mode удаленно нечем.
+        # Атрибут safeMode="false" у <service> в .vrd публикации или вручную в Конфигураторе.
+        Write-StepEvent -Step $Step -Phase 'progress' -Detail 'Серверная ИБ: снятие безопасного режима выполняется вручную (Конфигуратор: расширение MCP_HTTPService — снять «Безопасный режим» и «Защиту от опасных действий») или атрибутами safeMode/unsafeActionProtection в публикации'
+        Write-Host '  Серверная ИБ: снимите безопасный режим расширения вручную (Конфигуратор → Расширения → MCP_HTTPService → снять «Безопасный режим» и «Защита от опасных действий»), иначе HTTP-сервис MCP работать не будет.' -ForegroundColor Yellow
+        Write-BslLog "Установлено расширение $mcpExtName (серверная ИБ ${IbSrvr}\${IbRef}); безопасный режим снимается вручную"
+        Write-StepEvent -Step $Step -Phase 'success' -Detail "Расширение $mcpExtName установлено (safe-mode — см. предупреждение)"
+        return
+    }
 
     # HTTP-сервис должен выполняться вне безопасного режима и без защиты от
     # опасных действий. Подрежим config extension update (топ-уровневый

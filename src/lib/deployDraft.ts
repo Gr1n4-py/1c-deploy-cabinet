@@ -6,7 +6,23 @@
  * между переходами. ready=true — источник выбран полностью, мастер открыт.
  */
 
-export type DeployIbSource = 'dt' | 'template';
+export type DeployIbSource = 'dt' | 'template' | 'existing';
+
+/** Дескриптор подключения существующей ИБ (D12). */
+export interface DeployExistingIb {
+  /** file — каталог с 1Cv8.1CD; server — база в кластере 1С. */
+  kind: 'file' | 'server';
+  /** Каталог файловой ИБ (kind=file). */
+  path: string;
+  /** Адрес кластера 1С:Предприятие, host или host:порт (kind=server). */
+  srvr: string;
+  /** Имя базы в кластере (kind=server). */
+  ref: string;
+  /** URL чужой публикации (для MCP и карточки), необязательно. */
+  publishUrl: string;
+  /** Установить расширение MCP_HTTPService в подключаемую базу. */
+  installMcpExt: boolean;
+}
 
 export interface DeployDraft {
   ready: boolean;
@@ -16,6 +32,8 @@ export interface DeployDraft {
   templatePath: string;
   /** Источник в шаблоне: имя .dt или «1Cv8.cf» (конфигурация без данных). */
   templateSourceFile: string;
+  /** Существующая ИБ (ibSource=existing). */
+  existing: DeployExistingIb;
 }
 
 export const deployDraft: DeployDraft = {
@@ -24,4 +42,12 @@ export const deployDraft: DeployDraft = {
   dtPath: '',
   templatePath: '',
   templateSourceFile: '',
+  existing: {
+    kind: 'file',
+    path: '',
+    srvr: '',
+    ref: '',
+    publishUrl: '',
+    installMcpExt: true,
+  },
 };

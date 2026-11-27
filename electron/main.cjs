@@ -307,25 +307,79 @@ async function handleDeploy(req, res) {
   const dbUser = String(m.dbUser ?? '');
   const prefix = String(m.prefix ?? '');
   const apacheDir = String(m.apacheDir ?? '');
+  const ibSource = String(m.ibSource ?? 'dt');
+  const existingIb = ibSource === 'existing';
+  const ex = m.existing ?? {};
+  const exKind = String(ex.kind ?? 'file') === 'server' ? 'server' : 'file';
+  const exPath = String(ex.path ?? '').trim();
+  const exSrvr = String(ex.srvr ?? '').trim();
+  const exRef = String(ex.ref ?? '').trim();
+  const exPublishUrl = String(ex.publishUrl ?? '').trim();
+  const exInstallMcp = ex.installMcpExt !== false;
 
   if (!name.trim()) errors.push('Не указано имя проекта');
   if (!projectDir.trim()) errors.push('Не указана папка проекта');
-  // Источник базы: файл выгрузки .dt или 1Cv8.cf шаблона конфигурации (D13)
-  if (!dtPath.trim() && !templateCfPath.trim()) errors.push('Не указан источник базы: файл .dt или шаблон конфигурации');
-  if (dtPath.trim() && (!fs.existsSync(dtPath) || !fs.statSync(dtPath).isFile())) errors.push(`Файл .dt не найден: ${dtPath}`);
-  if (templateCfPath.trim() && (!fs.existsSync(templateCfPath) || !fs.statSync(templateCfPath).isFile())) errors.push(`Файл конфигурации шаблона 1Cv8.cf не найден: ${templateCfPath}`);
-  if (dtPath.trim() && templateCfPath.trim()) errors.push('Укажите только один источник базы: .dt или шаблон конфигурации');
+  if (existingIb) {
+    // Существующая ИБ (D12): источник базы не нужен, проверяется дескриптор
+    if (exKind === 'server') {
+      if (!exSrvr) errors.push('Не указан адрес кластера серверной ИБ (Сервер)');
+      if (!exRef) errors.push('Не указано имя серверной ИБ в кластере');
+    } else {
+      if (!exPath) {
+        errors.push('Не указан путь к каталогу существующей файловой ИБ');
+      } else if (!fs.existsSync(exPath) || !fs.statSync(exPath).isDirectory()) {
+        errors.push(`Каталог файловой ИБ не найден: ${exPath}`);
+      } else if (!fs.existsSync(path.join(exPath, '1Cv8.1CD'))) {
+        errors.push(`В каталоге ИБ нет файла 1Cv8.1CD — это не похоже на существующую базу: ${exPath}`);
+      }
+    }
+    if (exPublishUrl && !/^https?:\/\//i.test(exPublishUrl)) {
+      errors.push('URL публикации должен начинаться с http:// или https://');
+    }
+  } else {
+    // Источник базы: файл выгрузки .dt или 1Cv8.cf шаблона конфигурации (D13)
+    if (!dtPath.trim() && !templateCfPath.trim()) errors.push('Не указан источник базы: файл .dt или шаблон конфигурации');
+    if (dtPath.trim() && (!fs.existsSync(dtPath) || !fs.statSync(dtPath).isFile())) errors.push(`Файл .dt не найден: ${dtPath}`);
+    if (templateCfPath.trim() && (!fs.existsSync(templateCfPath) || !fs.statSync(templateCfPath).isFile())) errors.push(`Файл конфигурации шаблона 1Cv8.cf не найден: ${templateCfPath}`);
+    if (dtPath.trim() && templateCfPath.trim()) errors.push('Укажите только один источник базы: .dt или шаблон конфигурации');
+  }
   if (!platform.trim()) errors.push('Не выбрана платформа');
   const noUsers = Boolean(m.noUsers);
   if (!noUsers && !dbUser.trim()) errors.push('Не указан пользователь ИБ');
   if (!prefix.trim()) errors.push('Не указан префикс');
 
-  const port = parseInt(String(m.publishPort ?? ''), 10);
-  if (!Number.isFinite(port)) errors.push('Порт публикации должен быть числом');
-  else if (port <= 1024 || port > 65535) errors.push('Порт публикации должен быть в диапазоне 1025–65535');
+  // Решение по непустой папке проекта (2026-11-13): пользователь выбирает
+  // в диалоге мастера — перезаписать эталон, пропустить шаг или отменить.
+  const allowNonEmpty = m.allowNonEmptyProjectDir === true;
+  const skipProjectStep = m.skipProjectStep === true;
+  if (!skipProjectStep) {
+    let entries = [];
+    try {
+      entries = fs.existsSync(projectDir)
+        ? fs.readdirSync(projectDir).filter((e) => e !== 'fk_deploy_log.bsl')
+        : [];
+    } catch { /* недоступная папка — понятную ошибку выдаст runner */ }
+    if (entries.length > 0 && !allowNonEmpty) {
+      send(res, 409, {
+        code: 'projectDirNotEmpty',
+        projectDir,
+        errors: [`Папка проекта НЕ пуста: ${projectDir}. Выберите действие для существующей папки.`],
+      });
+      return;
+    }
+  }
 
-  if (!apacheDir.trim()) errors.push('Не указан каталог Apache');
-  else if (!fs.existsSync(apacheDir) || !fs.statSync(apacheDir).isDirectory()) errors.push(`Каталог Apache не найден: ${apacheDir}`);
+  // Публикация: для новой ИБ и существующей файловой — всегда (как при
+  // развертке новой базы). Для серверной ИБ публикацию выполняет
+  // администратор сервера — Apache не нужен.
+  const needApache = existingIb ? exKind === 'file' : true;
+  const port = parseInt(String(m.publishPort ?? ''), 10);
+  if (needApache) {
+    if (!Number.isFinite(port)) errors.push('Порт публикации должен быть числом');
+    else if (port <= 1024 || port > 65535) errors.push('Порт публикации должен быть в диапазоне 1025–65535');
+    if (!apacheDir.trim()) errors.push('Не указан каталог Apache');
+    else if (!fs.existsSync(apacheDir) || !fs.statSync(apacheDir).isDirectory()) errors.push(`Каталог Apache не найден: ${apacheDir}`);
+  }
 
   if (errors.length > 0) {
     send(res, 400, { errors });
@@ -343,9 +397,18 @@ async function handleDeploy(req, res) {
     name,
     projectDir,
     templateDir: String(m.templateDir ?? ''),
-    ibSource: templateCfPath ? 'template-cf' : 'dt',
-    dtPath,
-    templateCfPath,
+    ibSource: existingIb ? 'existing' : (templateCfPath ? 'template-cf' : 'dt'),
+    dtPath: existingIb ? '' : dtPath,
+    templateCfPath: existingIb ? '' : templateCfPath,
+    ib: existingIb ? {
+      kind: exKind,
+      path: exKind === 'file' ? exPath : '',
+      srvr: exKind === 'server' ? exSrvr : '',
+      ref: exKind === 'server' ? exRef : '',
+      publishUrl: exPublishUrl,
+      installMcpExt: exInstallMcp,
+      publish: exKind === 'file',
+    } : undefined,
     platformVersion: platform,
     platformBinPath: String(m.platformBinPath ?? ''),
     platformPath: String(m.platformPath ?? String(m.platformBinPath ?? '').replace(/[\\/]+bin[\\/]+1cv8\.exe$/i, '')),
@@ -355,8 +418,10 @@ async function handleDeploy(req, res) {
     dbPasswordStored: 'нет — пароль сохраняется отдельно (DPAPI, этап 0)',
     noUsers,
     prefix,
-    publishPort: port,
-    apacheDir,
+    publishPort: Number.isFinite(port) ? port : 0,
+    apacheDir: existingIb && !needApache ? '' : apacheDir,
+    allowNonEmptyProjectDir: allowNonEmpty,
+    skipProjectStep,
     features: {
       rulesAi: Boolean(m.features?.rulesAi),
       bslAnalyzer: Boolean(m.features?.bslAnalyzer),
@@ -443,6 +508,37 @@ async function handleProjectsDelete(req, res) {
     }
   }
   send(res, 200, { ok: true, filesDeleted });
+}
+
+// Переименование проекта: меняется только наименование в реестре (каталог на
+// диске не трогаем — на него завязаны конфиги, публикации и реестр).
+async function handleProjectsRename(req, res) {
+  const body = await readBody(req);
+  const projectDir = String(body?.projectDir ?? '').trim();
+  const name = String(body?.name ?? '').trim();
+  if (!projectDir) {
+    send(res, 400, { error: 'Не указан projectDir' });
+    return;
+  }
+  if (!name) {
+    send(res, 400, { error: 'Не указано новое наименование' });
+    return;
+  }
+  if (name.length > 200) {
+    send(res, 400, { error: 'Наименование слишком длинное (максимум 200 символов)' });
+    return;
+  }
+  const registry = await readJson(REGISTRY_PATH);
+  const projects = Array.isArray(registry?.projects) ? registry.projects : [];
+  const normalized = path.resolve(projectDir).toLowerCase();
+  const entry = projects.find((p) => path.resolve(String(p.projectDir ?? '')).toLowerCase() === normalized);
+  if (!entry) {
+    send(res, 404, { error: 'Проект не найден в реестре' });
+    return;
+  }
+  entry.name = name;
+  await writeJson(REGISTRY_PATH, { version: 1, projects });
+  send(res, 200, { ok: true, name });
 }
 
 // ---------- шаблоны конфигураций 1С (D13) ----------
@@ -1155,6 +1251,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/deploy/status' && req.method === 'GET') return await handleDeployStatus(res, url.searchParams);
     if (p === '/api/projects' && req.method === 'GET') return await handleProjects(res);
     if (p === '/api/projects/delete' && req.method === 'POST') return await handleProjectsDelete(req, res);
+    if (p === '/api/projects/rename' && req.method === 'POST') return await handleProjectsRename(req, res);
     if (p === '/api/projects/info' && req.method === 'POST') return await handleProjectsInfo(req, res);
     if (p === '/api/projects/open' && req.method === 'POST') return await handleProjectsOpen(req, res);
     if (p === '/api/projects/check-publish' && req.method === 'POST') return await handleProjectsCheckPublish(req, res);

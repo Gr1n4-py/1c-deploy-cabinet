@@ -61,15 +61,57 @@ $rulesCacheDir   = [string](Get-ManifestValue 'rulesCacheDir' 'C:\1C_Bases\AI\to
 $skipRulesUpdate = Get-ManifestFlag 'skipRulesUpdate'
 $bslAnalyzerDir  = [string](Get-ManifestValue 'bslAnalyzerDir' (Join-Path $env:LOCALAPPDATA 'Programs\bsl-analyzer'))
 $bslAnalyzerVer  = [string](Get-ManifestValue 'bslAnalyzerVersion')
+# Офлайн-кэш бинарников bsl-analyzer (приоритет перед install.ps1, см. D15)
+$bslAnalyzerCacheDir = [string](Get-ManifestValue 'bslAnalyzerCacheDir' 'C:\1C_Bases\AI\tools\bsl-analyzer')
 $skipBslAnalyzer = Get-ManifestFlag 'skipBslAnalyzer'
 $javaPath        = [string](Get-ManifestValue 'javaPath')
 $platformCtxDir  = [string](Get-ManifestValue 'platformContextDir' 'C:\1C_Bases\AI\tools\mcp-bsl-context')
 $platformCtxVer  = [string](Get-ManifestValue 'platformContextVersion' 'latest')
 $skipPlatformCtx = Get-ManifestFlag 'skipPlatformContext'
 $allowNonEmpty   = Get-ManifestFlag 'allowNonEmptyProjectDir'
+# Пропустить шаг 02-project целиком (выбор пользователя в диалоге непустой папки)
+$skipProjectStep = Get-ManifestFlag 'skipProjectStep'
 $locksWaitSec    = [int](Get-ManifestValue 'locksWaitSec' '120')
+# Сторож зависания дампов через пакетный Конфигуратор: столько секунд без
+# новых данных в журнале/каталоге выгрузки считаем зависанием (скрытый диалог)
+$dumpIdleWatchSec = [int](Get-ManifestValue 'dumpIdleWatchSec' '600')
 $noUsers         = Get-ManifestFlag 'noUsers'
 $skipPublish     = Get-ManifestFlag 'skipPublish'
+
+# Дескриптор ИБ (D12): источник базы 'dt' | 'template-cf' | 'existing'.
+# Для existing — секция ib манифеста: { kind, path | srvr/ref, publishUrl,
+# installMcpExt, publish }.
+function Get-IbValue {
+    param([string]$Key, $Default = '')
+    if (-not $m) { return $Default }
+    $ibProp = $m.PSObject.Properties['ib']
+    if (-not $ibProp -or $null -eq $ibProp.Value) { return $Default }
+    $v = $ibProp.Value.PSObject.Properties[$Key]
+    if ($null -eq $v -or $null -eq $v.Value) { return $Default }
+    if ([string]::IsNullOrWhiteSpace([string]$v.Value)) { return $Default }
+    return $v.Value
+}
+function Get-IbFlag {
+    param([string]$Key, [bool]$Default = $false)
+    if (-not $m) { return $Default }
+    $ibProp = $m.PSObject.Properties['ib']
+    if (-not $ibProp -or $null -eq $ibProp.Value) { return $Default }
+    $v = $ibProp.Value.PSObject.Properties[$Key]
+    if ($null -eq $v -or $null -eq $v.Value) { return $Default }
+    return [bool]$v.Value
+}
+
+$ibSource       = [string](Get-ManifestValue 'ibSource' 'dt')
+$existingIb     = ($ibSource -eq 'existing')
+$ibKind         = if ($existingIb) { ([string](Get-IbValue 'kind' 'file')).ToLowerInvariant() } else { 'file' }
+$IbPathExternal = if ($existingIb -and $ibKind -eq 'file') { [string](Get-IbValue 'path') } else { '' }
+$IbSrvr         = if ($existingIb -and $ibKind -eq 'server') { [string](Get-IbValue 'srvr') } else { '' }
+$IbRef          = if ($existingIb -and $ibKind -eq 'server') { [string](Get-IbValue 'ref') } else { '' }
+$IbPublishUrl   = if ($existingIb) { [string](Get-IbValue 'publishUrl') } else { '' }
+# Флаги существующей ИБ: установка MCP-расширения (по умолч. вкл) и публикация
+# в Apache (только файловая, по умолч. вкл). skipPublish прежний режим тоже поддерживает.
+$installMcpExt  = if ($existingIb) { Get-IbFlag 'installMcpExt' $true } else { $true }
+$publishApache  = if ($existingIb) { Get-IbFlag 'publish' ($ibKind -eq 'file') } else { -not $skipPublish }
 
 # Пароль ИБ: в манифесте визарда отсутствует (DPAPI — этап 0);
 # для полностью автоматических прогонов допускается поле dbPassword.
@@ -139,19 +181,40 @@ try {
         Test-PathOrFail -Path $templateDir -What 'templateDir'
         Test-PathOrFail -Path (Join-Path $templateDir '.kilo') -What 'templateDir: папка .kilo\ не найдена'
         Test-PathOrFail -Path (Join-Path $templateDir 'env.json') -What 'templateDir: env.json не найден'
-        # Источник базы: .dt (выгрузка/шаблон с demo-dt) ИЛИ 1Cv8.cf шаблона конфигурации (D13)
-        if ($dtPath) {
-            Test-PathOrFail -Path $dtPath -What 'dtPath'
-        }
-        elseif ($templateCfPath) {
-            Test-PathOrFail -Path $templateCfPath -What 'templateCfPath'
+        if ($existingIb) {
+            # Существующая ИБ: источник базы не нужен, проверяется дескриптор подключения
+            if ($ibKind -eq 'file') {
+                if (-not $IbPathExternal) { throw 'Не задан путь к существующей файловой ИБ (ib.path)' }
+                Test-PathOrFail -Path $IbPathExternal -What 'ib.path (каталог файловой ИБ)'
+                if (-not (Test-Path -LiteralPath (Join-Path $IbPathExternal '1Cv8.1CD'))) {
+                    throw "В каталоге ИБ не найден файл 1Cv8.1CD: $IbPathExternal — это не похоже на существующую файловую базу"
+                }
+            }
+            elseif ($ibKind -eq 'server') {
+                if (-not $IbSrvr) { throw 'Не задан адрес кластера серверной ИБ (ib.srvr)' }
+                if (-not $IbRef) { throw 'Не задано имя серверной ИБ в кластере (ib.ref)' }
+            }
+            else {
+                throw "Неизвестный тип существующей ИБ: $ibKind (ожидается file|server)"
+            }
         }
         else {
-            throw 'Не задан источник базы: dtPath или templateCfPath'
+            # Источник базы: .dt (выгрузка/шаблон с demo-dt) ИЛИ 1Cv8.cf шаблона конфигурации (D13)
+            if ($dtPath) {
+                Test-PathOrFail -Path $dtPath -What 'dtPath'
+            }
+            elseif ($templateCfPath) {
+                Test-PathOrFail -Path $templateCfPath -What 'templateCfPath'
+            }
+            else {
+                throw 'Не задан источник базы: dtPath или templateCfPath'
+            }
         }
         if (-not $projectDir) { throw 'Не задан projectDir' }
-        if (-not $apacheDir) { throw 'Не задан apacheDir' }
-        if ($publishPort -le 1024 -or $publishPort -gt 65535) { throw "publishPort должен быть в диапазоне 1025–65535 ($publishPort)" }
+        if ($publishApache) {
+            if (-not $apacheDir) { throw 'Не задан apacheDir' }
+            if ($publishPort -le 1024 -or $publishPort -gt 65535) { throw "publishPort должен быть в диапазоне 1025–65535 ($publishPort)" }
+        }
         if (-not $name) { throw 'Не задано name' }
     }
 
@@ -163,58 +226,101 @@ try {
         Write-StepEvent -Step '01-platform' -Phase 'progress' -Detail "Платформа: $($script:PlatformDir) (версия $($script:PlatformVer)); ibcmd: $($script:Ibcmd)"
     }
 
-    Invoke-Step '02-project' 'Создание проекта и копирование эталона' {
-        Set-BslLogPath -Path (Join-Path $projectDir 'fk_deploy_log.bsl')
-        Initialize-CoreProject -ProjectDir $projectDir -TemplateDir $templateDir -AllowNonEmpty:$allowNonEmpty
-        Write-BslLog "Начало развёртывания: ProjectDir=$projectDir, runId=$(Get-ManifestValue 'runId')"
-        Copy-CoreTemplateFiles -ProjectDir $projectDir -TemplateDir $templateDir
-        New-CoreProjectStructure -ProjectDir $projectDir
+    if ($skipProjectStep) {
+        Write-StepEvent -Step '02-project' -Phase 'skipped' -Detail 'Создание проекта пропущено по выбору пользователя — папка оставлена как есть'
+        $script:StepsState['02-project'] = 'skipped'
+    }
+    else {
+        Invoke-Step '02-project' 'Создание проекта и копирование эталона' {
+            Set-BslLogPath -Path (Join-Path $projectDir 'fk_deploy_log.bsl')
+            Initialize-CoreProject -ProjectDir $projectDir -TemplateDir $templateDir -AllowNonEmpty:$allowNonEmpty
+            Write-BslLog "Начало развёртывания: ProjectDir=$projectDir, runId=$(Get-ManifestValue 'runId')"
+            Copy-CoreTemplateFiles -ProjectDir $projectDir -TemplateDir $templateDir
+            New-CoreProjectStructure -ProjectDir $projectDir
+        }
     }
 
     Invoke-Step '03-config' 'Конфигурация .dev.env и env.json' {
-        $ibPath = Join-Path $projectDir 'build\ib'
-        $script:IbPath = $ibPath
+        # Путь ИБ: для новой файловой — build\ib проекта; для существующей — из дескриптора
+        $script:IbPath = if ($existingIb) { $IbPathExternal } else { Join-Path $projectDir 'build\ib' }
         Set-CoreDevEnv -ProjectDir $projectDir -TemplateDir $templateDir `
             -PlatformDir $script:PlatformDir -PlatformVersion $script:PlatformVer `
-            -IbPath $ibPath -IbKind 'file' -DbUser $dbUser -DbPassword $dbPassword `
+            -IbPath $script:IbPath -IbKind $ibKind -IbSrvr $IbSrvr -IbRef $IbRef -PublishUrl '' `
+            -DbUser $dbUser -DbPassword $dbPassword `
             -Prefix $prefix -NewObjectsIn $newObjectsIn
-        Set-CoreEnvJson -ProjectDir $projectDir -IbPath $ibPath -DbUser $dbUser -DbPassword $dbPassword -PlatformVersion $script:PlatformVer
+        Set-CoreEnvJson -ProjectDir $projectDir -IbKind $ibKind -IbPath $script:IbPath `
+            -IbSrvr $IbSrvr -IbRef $IbRef `
+            -DbUser $dbUser -DbPassword $dbPassword -PlatformVersion $script:PlatformVer
     }
 
-    Invoke-Step '04-ib-create' 'Создание ИБ' {
-        if ($dtPath) {
-            New-CoreInfobaseFromDt -Ibcmd $script:Ibcmd -IbPath $script:IbPath -DtPath $dtPath -ProjectDir $projectDir
+    # Существующая ИБ — без отдельного шага-проверки (решение пользователя
+    # 2026-11-13): база заведомо рабочая; ошибки адреса/имени серверной ИБ
+    # выдаст шаг дампов (пакетный Конфигуратор), файловой — валидация
+    # манифеста (00-validate) и шаг блокировок.
+    if ($existingIb) {
+        Write-StepEvent -Step '04-ib-create' -Phase 'skipped' -Detail 'Существующая ИБ — создание базы не выполняется'
+        $script:StepsState['04-ib-create'] = 'skipped'
+    }
+    else {
+        Invoke-Step '04-ib-create' 'Создание ИБ' {
+            if ($dtPath) {
+                New-CoreInfobaseFromDt -Ibcmd $script:Ibcmd -IbPath $script:IbPath -DtPath $dtPath -ProjectDir $projectDir
+            }
+            else {
+                New-CoreInfobaseFromCf -Ibcmd $script:Ibcmd -IbPath $script:IbPath -CfPath $templateCfPath -ProjectDir $projectDir
+            }
         }
-        else {
-            New-CoreInfobaseFromCf -Ibcmd $script:Ibcmd -IbPath $script:IbPath -CfPath $templateCfPath -ProjectDir $projectDir
+    }
+
+    if ($ibKind -eq 'server') {
+        # D12 (уточнение 2026-11-13): для серверной ИБ блокировок/завершений
+        # сеансов и rac-проверок нет — администрирование делает администратор
+        # сервера; занятость базы и адрес проверит шаг дампов (Конфигуратор)
+        Write-StepEvent -Step '05-locks' -Phase 'skipped' -Detail 'Серверная ИБ — проверка блокировок не выполняется (без принудительных действий, D12)'
+        $script:StepsState['05-locks'] = 'skipped'
+    }
+    else {
+        Invoke-Step '05-locks' 'Проверка блокировок ИБ' {
+            Assert-CoreIbFree -IbPath $script:IbPath -Step '05-locks' -MaxWaitSec $locksWaitSec
         }
     }
 
-    Invoke-Step '05-locks' 'Проверка блокировок ИБ' {
-        Assert-CoreIbFree -IbPath $script:IbPath -Step '05-locks' -MaxWaitSec $locksWaitSec
+    if ($installMcpExt) {
+        Invoke-Step '06-mcp-ext' 'Установка расширения MCP_HTTPService' {
+            Install-CoreMcpExtension -IbPath $script:IbPath -IbKind $ibKind -IbSrvr $IbSrvr -IbRef $IbRef `
+                -ProjectDir $projectDir `
+                -PlatformDir $script:PlatformDir -Ibcmd $script:Ibcmd `
+                -DbUser $dbUser -DbPassword $dbPassword -Step '06-mcp-ext'
+        }
     }
-
-    Invoke-Step '06-mcp-ext' 'Установка расширения MCP_HTTPService' {
-        Install-CoreMcpExtension -IbPath $script:IbPath -ProjectDir $projectDir `
-            -PlatformDir $script:PlatformDir -Ibcmd $script:Ibcmd `
-            -DbUser $dbUser -DbPassword $dbPassword -Step '06-mcp-ext'
+    else {
+        Write-StepEvent -Step '06-mcp-ext' -Phase 'skipped' -Detail 'Установка MCP-расширения отключена в мастере'
+        $script:StepsState['06-mcp-ext'] = 'skipped'
     }
 
     Invoke-Step '07-cf-dump' 'Выгрузка основной конфигурации (src/cf)' {
-        Export-CoreCf -Ibcmd $script:Ibcmd -IbPath $script:IbPath -ProjectDir $projectDir -DbUser $dbUser -DbPassword $dbPassword
+        if ($ibKind -eq 'server') {
+            Export-CoreServerDump -DesignerExe (Join-Path $script:PlatformDir 'bin\1cv8.exe') `
+                -Srvr $IbSrvr -Ref $IbRef -DbUser $dbUser -DbPassword $dbPassword `
+                -ProjectDir $projectDir -Step '07-cf-dump' -IdleWatchSec $dumpIdleWatchSec
+        }
+        else {
+            Export-CoreCf -Ibcmd $script:Ibcmd -IbPath $script:IbPath -ProjectDir $projectDir -DbUser $dbUser -DbPassword $dbPassword
+        }
     }
 
     Invoke-Step '08-cfe-dump' 'Выгрузка расширений (src/cfe)' {
-        Export-CoreCfe -Ibcmd $script:Ibcmd -IbPath $script:IbPath -ProjectDir $projectDir -DbUser $dbUser -DbPassword $dbPassword
+        if ($ibKind -eq 'server') {
+            Export-CoreServerDump -DesignerExe (Join-Path $script:PlatformDir 'bin\1cv8.exe') `
+                -Srvr $IbSrvr -Ref $IbRef -DbUser $dbUser -DbPassword $dbPassword `
+                -ProjectDir $projectDir -AllExtensions -Step '08-cfe-dump' -IdleWatchSec $dumpIdleWatchSec
+        }
+        else {
+            Export-CoreCfe -Ibcmd $script:Ibcmd -IbPath $script:IbPath -ProjectDir $projectDir -DbUser $dbUser -DbPassword $dbPassword
+        }
     }
 
-    if ($skipPublish) {
-        Write-StepEvent -Step '09-publish' -Phase 'skipped' -Detail 'skipPublish задан (например, серверная ИБ, публикация выполнена администратором)'
-        $script:StepsState['09-publish'] = 'skipped'
-        $script:PublishUrl = ''
-        $devEnvPath = Join-Path $projectDir '.dev.env'
-    }
-    else {
+    if ($publishApache -and (Test-Path -LiteralPath $script:IbPath -PathType Container)) {
         Invoke-Step '09-publish' 'Публикация ИБ (Apache portable)' {
             $devEnvPath = Join-Path $projectDir '.dev.env'
             $r = Publish-CoreApache -ApacheDir $apacheDir -PublishPort $publishPort `
@@ -222,6 +328,22 @@ try {
                 -DbUser $dbUser -DbPassword $dbPassword -DevEnvPath $devEnvPath -Step '09-publish'
             $script:PublishUrl = $r.PublishUrl
         }
+    }
+    else {
+        # Серверная ИБ, отключенная публикация или skipPublish: URL чужой публикации
+        # из дескриптора (если задан) пишется в .dev.env — им пользуется 13-mcp-config
+        $script:PublishUrl = $IbPublishUrl
+        $devEnvPath = Join-Path $projectDir '.dev.env'
+        if ($script:PublishUrl) {
+            Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_PUBLISH_URL' -Value $script:PublishUrl
+            Write-StepEvent -Step '09-publish' -Phase 'skipped' -Detail "Публикация не выполняется; используется указанная: $($script:PublishUrl)"
+        }
+        else {
+            Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_PUBLISH_URL' -Value ''
+            $why = if ($ibKind -eq 'server') { 'серверная ИБ — публикацию выполняет администратор сервера' } else { 'публикация отключена в мастере' }
+            Write-StepEvent -Step '09-publish' -Phase 'skipped' -Detail $why
+        }
+        $script:StepsState['09-publish'] = 'skipped'
     }
 
     Invoke-Step '10-rules' 'Установка правил AI-агента (ai_rules_1c)' {
@@ -232,6 +354,7 @@ try {
     Invoke-Step '11-bsl-analyzer' 'Установка и настройка bsl-analyzer' {
         Install-CoreBslAnalyzer -ProjectDir $projectDir -ProjectRoot $projectDir `
             -BslAnalyzerDir $bslAnalyzerDir -BslAnalyzerVersion $bslAnalyzerVer `
+            -BslAnalyzerCacheDir $bslAnalyzerCacheDir `
             -SkipBslAnalyzer:$skipBslAnalyzer -Step '11-bsl-analyzer'
     }
 
@@ -284,11 +407,16 @@ try {
     if ($existing) {
         $existing.publishUrl = [string]$script:PublishUrl
         $existing.lastDeployAt = $now
+        if (-not $existing.PSObject.Properties['kind']) {
+            $existing | Add-Member -NotePropertyName 'kind' -NotePropertyValue $ibKind
+        }
+        else { $existing.kind = $ibKind }
     }
     else {
         $entry = [pscustomobject]@{
             name        = $name
             projectDir  = $projectDir
+            kind        = $ibKind
             createdAt   = $now
             lastDeployAt = $now
             publishUrl  = [string]$script:PublishUrl

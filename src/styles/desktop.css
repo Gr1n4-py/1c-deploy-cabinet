@@ -10,13 +10,54 @@
   min-height: 0;
 }
 
+/* Область контента — скролл-контейнер. Центрирование наполнения делается
+   auto-полями потомков (правило ниже), а не align-items/justify-content:
+   при переполнении (список карточек выше области) auto-поля схлопываются
+   в 0, контент прижимается к началу скролл-области, и верх списка
+   доступен прокрутке, а не «отрезается» центрированием. */
 .desktop-content {
   flex: 1;
   margin: 20px;
   border: 2px dashed var(--border);
   border-radius: 14px;
   display: flex;
-  align-items: center;
-  justify-content: center;
   overflow: auto;
+}
+
+.desktop-content > * {
+  margin: auto;
+}
+
+/* Скроллбар области контента в стиле темы (Chromium/WebKit): тонкий,
+   скруглённый, без кнопок-стрелок; ползунок — приглушенный серо-синий
+   (var(--muted) с прозрачностью 40%), при наведении — акцентный синий. */
+.desktop-content::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.desktop-content::-webkit-scrollbar-track {
+  background: var(--bg-soft);
+}
+
+.desktop-content::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 40%, transparent);
+  border-radius: 8px;
+  min-height: 40px;
+}
+
+.desktop-content::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+}
+
+.desktop-content::-webkit-scrollbar-button {
+  display: none;
+}
+
+/* Firefox: псевдоэлементы WebKit не поддерживает — стандартные свойства */
+@supports not selector(::-webkit-scrollbar) {
+  .desktop-content {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted) 40%, transparent) var(--bg-soft);
+  }
 }

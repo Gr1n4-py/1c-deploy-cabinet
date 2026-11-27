@@ -1,9 +1,12 @@
 /**
- * Выбор источника информационной базы — содержимое вкладки
- * «Добавить новый проект» (рабочий стол): файл выгрузки .dt |
- * шаблон конфигурации (дерево установленных шаблонов + установка из zip)
- * | существующая ИБ (в разработке, D12). По «Следующий шаг» выбор
- * сохраняется в deployDraft и открывается мастер (src/pages/newProject.ts).
+ * Выбор способа развертки — содержимое вкладки «Добавить новый проект»
+ * (рабочий стол). Два экрана (структура 2026-11-12):
+ * 1) три кнопки: «Файл выгрузки .dt» | «Из шаблона конфигурации»
+ *    | «Добавить проект к уже существующей ИБ»;
+ * 2) после нажатия кнопки — поля и команды выбранного способа
+ *    (кнопка «← Выбрать другой источник» возвращает к выбору).
+ * По «Следующий шаг» выбор сохраняется в deployDraft и открывается мастер
+ * (src/pages/newProject.ts).
  */
 import {
   apiGet,
@@ -29,8 +32,17 @@ interface TemplateCache {
 
 let cache: TemplateCache = { root: '', templates: [], loaded: false };
 
+/**
+ * Подсказка под деревом шаблонов. Без абсолютных путей: фактический каталог
+ * шаблонов из настроек показывается отдельной строкой статуса после загрузки.
+ */
+const TPL_HINT_DEFAULT =
+  'Шаблоны сканирует приложение кабинета: каталог шаблонов из настроек. Скачивание с releases.1c.ru — вручную; здесь — установка скачанного zip.';
+
 export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): void {
-  // Локальное состояние сеется из черновика: возврат на вкладку не сбрасывает выбор
+  // Выбранный способ развертки: '' — показываются три кнопки выбора.
+  // Локальное состояние: при каждом открытии вкладки — снова выбор способа.
+  let picked: DeployIbSource | '' = '';
   let ibSource: DeployIbSource = deployDraft.ibSource;
   let dtPath = deployDraft.dtPath;
   let templatePath = deployDraft.templatePath;
@@ -38,53 +50,58 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
   let installingZip = false;
   // true — дерево показывает шаблоны из папки, указанной пользователем вручную
   let manualActive = false;
+  // Дескриптор существующей ИБ (D12); публикация файловой ИБ выполняется всегда
+  let exKind = deployDraft.existing.kind;
+  let exPath = deployDraft.existing.path;
+  let exSrvr = deployDraft.existing.srvr;
+  let exRef = deployDraft.existing.ref;
+  let exPublishUrl = deployDraft.existing.publishUrl;
+  let exInstallMcp = deployDraft.existing.installMcpExt;
 
-  // ---------- шапка: переключатель источника ----------
+  // ---------- экран 1: выбор способа развертки ----------
 
-  const srcWrap = document.createElement('div');
-  srcWrap.className = 'wfield';
-  const srcLabel = document.createElement('div');
-  srcLabel.className = 'wfield-label';
-  srcLabel.textContent = 'Источник информационной базы *';
-  srcWrap.appendChild(srcLabel);
-  const toggle = document.createElement('div');
-  toggle.className = 'wsource-toggle wsource-toggle-stack';
-  const modes: { value: DeployIbSource | 'existing'; label: string; note?: string }[] = [
-    { value: 'dt', label: 'Файл выгрузки .dt' },
-    { value: 'template', label: 'Из шаблона конфигурации' },
-    { value: 'existing', label: 'Добавить проект к уже существующей ИБ', note: '*в разработке' },
+  const pickWrap = document.createElement('div');
+  pickWrap.className = 'wpick';
+  const pickModes: { value: DeployIbSource; title: string; note: string }[] = [
+    {
+      value: 'dt',
+      title: 'Файл выгрузки .dt',
+      note: 'Развернуть проект из готовой выгрузки информационной базы',
+    },
+    {
+      value: 'template',
+      title: 'Из шаблона конфигурации',
+      note: 'Установленный шаблон типовой конфигурации: демо-выгрузка или чистая база из 1Cv8.cf',
+    },
+    {
+      value: 'existing',
+      title: 'Добавить проект к уже существующей ИБ',
+      note: 'Подключить готовую файловую или серверную базу к AI-разработке',
+    },
   ];
-  for (const mode of modes) {
-    const item = document.createElement('label');
-    item.className = 'wsource-item';
-    const radio = document.createElement('input');
-    radio.type = 'radio';
-    radio.name = 'ib-source-pick';
-    const disabled = mode.value === 'existing';
-    radio.disabled = disabled;
-    if (!disabled) radio.checked = ibSource === mode.value;
-    const text = document.createElement('span');
-    text.textContent = mode.label;
-    item.appendChild(radio);
-    item.appendChild(text);
-    if (mode.note) {
-      const note = document.createElement('span');
-      note.className = 'wsource-note';
-      note.textContent = mode.note;
-      item.appendChild(note);
-      item.classList.add('wsource-item-disabled');
-    }
-    radio.addEventListener('change', () => {
-      if (mode.value === 'existing' || ibSource === mode.value) return;
+  for (const mode of pickModes) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'wpick-btn';
+    const title = document.createElement('span');
+    title.className = 'wpick-title';
+    title.textContent = mode.title;
+    const note = document.createElement('span');
+    note.className = 'wpick-note';
+    note.textContent = mode.note;
+    btn.appendChild(title);
+    btn.appendChild(note);
+    btn.addEventListener('click', () => {
+      if (picked === mode.value) return;
+      picked = mode.value;
       ibSource = mode.value;
       syncDraft();
       applyVisibility();
       refresh();
     });
-    toggle.appendChild(item);
+    pickWrap.appendChild(btn);
   }
-  srcWrap.appendChild(toggle);
-  root.appendChild(srcWrap);
+  root.appendChild(pickWrap);
 
   // ---------- вариант а): файл выгрузки .dt ----------
 
@@ -249,7 +266,7 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
 
   const tplHint = document.createElement('div');
   tplHint.className = 'wfield-hint';
-  tplHint.textContent = 'Шаблоны сканирует приложение кабинета: каталог шаблонов из настроек (по умолчанию C:\\1C_Bases\\SHABLONI). Скачивание с releases.1c.ru — вручную; здесь — установка скачанного zip.';
+  tplHint.textContent = TPL_HINT_DEFAULT;
   root.appendChild(tplHint);
 
   // Источник базы из шаблона — появляется после выбора шаблона в дереве
@@ -275,7 +292,189 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
   });
   root.appendChild(sourceWrap);
 
-  // ---------- «Следующий шаг» ----------
+  // ---------- вариант в): существующая ИБ (D12) ----------
+
+  const exWrap = document.createElement('div');
+  exWrap.className = 'wfield';
+
+  const exKindLabel = document.createElement('div');
+  exKindLabel.className = 'wfield-label';
+  exKindLabel.textContent = 'Тип существующей базы *';
+  exWrap.appendChild(exKindLabel);
+  const exKindToggle = document.createElement('div');
+  exKindToggle.className = 'wsource-toggle';
+  for (const k of [
+    { value: 'file' as const, label: 'Файловая (каталог с 1Cv8.1CD)' },
+    { value: 'server' as const, label: 'Серверная (кластер 1С)' },
+  ]) {
+    const item = document.createElement('label');
+    item.className = 'wsource-item';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'ex-ib-kind';
+    radio.checked = exKind === k.value;
+    const text = document.createElement('span');
+    text.textContent = k.label;
+    item.appendChild(radio);
+    item.appendChild(text);
+    radio.addEventListener('change', () => {
+      if (exKind === k.value) return;
+      exKind = k.value;
+      syncDraft();
+      applyVisibility();
+      refresh();
+    });
+    exKindToggle.appendChild(item);
+  }
+  exWrap.appendChild(exKindToggle);
+
+  /** Текстовое поле формы существующей ИБ (структура как у поля .dt). */
+  function exTextField(
+    labelText: string,
+    placeholder: string,
+    hint: string,
+    get: () => string,
+    set: (v: string) => void,
+    browseDir = false,
+  ): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'wfield';
+    const label = document.createElement('label');
+    label.className = 'wfield-label';
+    const span = document.createElement('span');
+    span.textContent = labelText;
+    label.appendChild(span);
+    const row = document.createElement('div');
+    row.className = 'wfield-input-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'wfield-input';
+    input.placeholder = placeholder;
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.value = get();
+    input.addEventListener('input', () => {
+      set(input.value);
+      syncDraft();
+      refresh();
+    });
+    row.appendChild(input);
+    if (browseDir) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wfield-browse';
+      btn.title = 'Выбрать папку';
+      btn.setAttribute('aria-label', `Выбрать: ${labelText}`);
+      btn.innerHTML = FOLDER_SVG;
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        void apiPost<ToolBrowseResult>('/api/tools/browse', { kind: 'dir', filter: '', defaultPath: get() }, 150000)
+          .then((r) => {
+            if (r.found && r.path) {
+              set(r.path);
+              input.value = r.path;
+              syncDraft();
+              refresh();
+              showToast(`Выбрано: ${r.path}`);
+            }
+          })
+          .catch(() => showToast('Проводник недоступен — запустите приложение кабинета', 'warn'))
+          .finally(() => { btn.disabled = false; });
+      });
+      row.appendChild(btn);
+    }
+    label.appendChild(row);
+    wrap.appendChild(label);
+    const hintEl = document.createElement('div');
+    hintEl.className = 'wfield-hint';
+    hintEl.textContent = hint;
+    wrap.appendChild(hintEl);
+    return wrap;
+  }
+
+  /** Чекбокс формы существующей ИБ. */
+  function exCheckbox(labelText: string, get: () => boolean, set: (v: boolean) => void): HTMLElement {
+    const wrap = document.createElement('label');
+    wrap.className = 'wcheck';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = get();
+    const text = document.createElement('span');
+    text.textContent = labelText;
+    wrap.appendChild(input);
+    wrap.appendChild(text);
+    input.addEventListener('change', () => {
+      set(input.checked);
+      syncDraft();
+      refresh();
+    });
+    return wrap;
+  }
+
+  const exPathWrap = exTextField(
+    'Каталог файловой ИБ *',
+    'C:\\1C_Bases\\InfoBase7',
+    'Существующий каталог базы, в котором лежит файл 1Cv8.1CD. Сам каталог не изменяется.',
+    () => exPath,
+    (v) => { exPath = v; },
+    true,
+  );
+  const exSrvrWrap = exTextField(
+    'Сервер (кластер) *',
+    'localhost',
+    'Адрес сервера 1С:Предприятия. Порт агента, если не стандартный (1540), — через двоеточие: host:1641.',
+    () => exSrvr,
+    (v) => { exSrvr = v; },
+  );
+  const exRefWrap = exTextField(
+    'Имя базы в кластере *',
+    'infobase1',
+    'Имя информационной базы, как оно задано в кластере серверов.',
+    () => exRef,
+    (v) => { exRef = v; },
+  );
+  const exPubWrap = exTextField(
+    'URL публикации',
+    'http://localhost:8080/base',
+    'Необязательно: адрес уже существующей веб-публикации базы — нужен для MCP-инструментов агента и статуса публикации в карточке.',
+    () => exPublishUrl,
+    (v) => { exPublishUrl = v; },
+  );
+  const exMcpCheck = exCheckbox(
+    'Установить расширение MCP_HTTPService в эту базу (для агента; изменяет конфигурацию расширений)',
+    () => exInstallMcp,
+    (v) => { exInstallMcp = v; },
+  );
+  exWrap.appendChild(exPathWrap);
+  exWrap.appendChild(exSrvrWrap);
+  exWrap.appendChild(exRefWrap);
+  exWrap.appendChild(exPubWrap);
+  exWrap.appendChild(exMcpCheck);
+  const exHint = document.createElement('div');
+  exHint.className = 'wfield-hint';
+  exHint.textContent =
+    'Существующая база не изменяется и не создается заново: кабинет подключится к ней, выгрузит исходники конфигурации и расширений (src/cf, src/cfe) и настроит проект для AI-разработки. ' +
+    'Файловая база публикуется в portable Apache всегда (порт и каталог задаются в мастере); для серверной базы публикацию и управление сеансами выполняет администратор сервера, ' +
+    'занятость базы проверяется мягко (без завершения сеансов).';
+  exWrap.appendChild(exHint);
+  const exError = document.createElement('div');
+  exError.className = 'wfield-error';
+  exWrap.appendChild(exError);
+  root.appendChild(exWrap);
+
+  // ---------- подвал: возврат к выбору способа и «Следующий шаг» ----------
+
+  const backBtn = document.createElement('button');
+  backBtn.className = 'wbtn wsource-back';
+  backBtn.type = 'button';
+  backBtn.textContent = '← Выбрать другой источник';
+  backBtn.addEventListener('click', () => {
+    if (!picked) return;
+    picked = '';
+    applyVisibility();
+  });
+  root.appendChild(backBtn);
 
   const nextBtn = document.createElement('button');
   nextBtn.className = 'accent-btn wsource-next';
@@ -291,34 +490,89 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
 
   // ---------- логика ----------
 
+  /** Подсказка под кнопками шаблонов: путь каталога показывает статус после загрузки. */
+  function tplHintText(): string {
+    return manualActive
+      ? 'Показаны шаблоны из указанной вручную папки. «Обновить список» вернет каталог шаблонов из настроек.'
+      : TPL_HINT_DEFAULT;
+  }
+
   function syncDraft(): void {
     deployDraft.ibSource = ibSource;
     deployDraft.dtPath = dtPath;
     deployDraft.templatePath = templatePath;
     deployDraft.templateSourceFile = templateSourceFile;
+    deployDraft.existing = {
+      kind: exKind,
+      path: exPath,
+      srvr: exSrvr,
+      ref: exRef,
+      publishUrl: exPublishUrl,
+      installMcpExt: exInstallMcp,
+    };
   }
 
   function applyVisibility(): void {
-    const template = ibSource === 'template';
-    dtWrap.style.display = template ? 'none' : '';
+    // Видимость форм определяется только picked: «Выбрать другой источник»
+    // сбрасывает picked='' и гарантированно прячет все поля способа
+    const template = picked === 'template';
+    const existing = picked === 'existing';
+    pickWrap.style.display = picked ? 'none' : '';
+    backBtn.style.display = picked ? '' : 'none';
+    nextBtn.style.display = picked ? '' : 'none';
+    dtWrap.style.display = picked === 'dt' ? '' : 'none';
     tplWrap.style.display = template ? '' : 'none';
     buttonsRow.style.display = template ? '' : 'none';
     tplHint.style.display = template ? '' : 'none';
     const sourceVisible = template && Boolean(templatePath);
     sourceWrap.style.display = sourceVisible ? '' : 'none';
-    if (template && !cache.loaded) {
-      void loadTemplates().then(renderTemplates);
+    if (template) {
+      // Дерево — часть DOM этого открытия вкладки: рисуем при каждом выборе
+      if (cache.loaded) afterTemplatesLoaded();
+      else void loadTemplates().then(afterTemplatesLoaded);
+    }
+    exWrap.style.display = existing ? '' : 'none';
+    if (existing) {
+      const server = exKind === 'server';
+      exPathWrap.style.display = server ? 'none' : '';
+      exSrvrWrap.style.display = server ? '' : 'none';
+      exRefWrap.style.display = server ? '' : 'none';
+      // Файловая ИБ публикуется всегда (как при развертке новой базы) — поле
+      // URL публикации нужно только серверной (публикацию делает админ сервера)
+      exPubWrap.style.display = server ? '' : 'none';
+      exMcpCheck.style.display = '';
     }
   }
 
+  /** После загрузки реестра шаблонов: отрисовать дерево и восстановить выбор. */
+  function afterTemplatesLoaded(): void {
+    renderTemplates();
+    const selected = cache.templates.find((t) => t.dir === templatePath);
+    if (selected) fillSourceSelect(selected);
+  }
+
   function refresh(): void {
-    const dtErr = ibSource === 'dt' && !dtPath.trim() ? 'Выберите файл выгрузки .dt' : '';
-    const tplErr = ibSource === 'template' && !templatePath ? 'Выберите шаблон конфигурации в дереве' : '';
-    const srcErr = ibSource === 'template' && templatePath && !templateSourceFile ? 'Выберите источник базы из шаблона' : '';
+    const dtErr = picked === 'dt' && !dtPath.trim() ? 'Выберите файл выгрузки .dt' : '';
+    const tplErr = picked === 'template' && !templatePath ? 'Выберите шаблон конфигурации в дереве' : '';
+    const srcErr = picked === 'template' && templatePath && !templateSourceFile ? 'Выберите источник базы из шаблона' : '';
+    const exErrs: string[] = [];
+    if (picked === 'existing') {
+      if (exKind === 'file') {
+        if (!exPath.trim()) exErrs.push('Укажите каталог файловой ИБ');
+      } else {
+        if (!exSrvr.trim()) exErrs.push('Укажите адрес сервера (кластера)');
+        if (!exRef.trim()) exErrs.push('Укажите имя базы в кластере');
+        if (exPublishUrl.trim() && !/^https?:\/\//i.test(exPublishUrl.trim())) {
+          exErrs.push('URL публикации должен начинаться с http:// или https://');
+        }
+      }
+    }
+    const exErr = exErrs.join(' · ');
     dtError.textContent = dtErr;
     tplError.textContent = tplErr || srcErr;
-    nextBtn.disabled = Boolean(dtErr || tplErr || srcErr);
-    const sourceVisible = ibSource === 'template' && Boolean(templatePath);
+    exError.textContent = exErr;
+    nextBtn.disabled = Boolean(dtErr || tplErr || srcErr || exErr);
+    const sourceVisible = picked === 'template' && Boolean(templatePath);
     sourceWrap.style.display = sourceVisible ? '' : 'none';
   }
 
@@ -338,9 +592,7 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
   }
 
   function renderTemplates(): void {
-    tplHint.textContent = manualActive
-      ? 'Показаны шаблоны из указанной вручную папки. «Обновить список» вернет каталог шаблонов из настроек.'
-      : 'Шаблоны сканирует приложение кабинета: каталог шаблонов из настроек (по умолчанию C:\\1C_Bases\\SHABLONI). Скачивание с releases.1c.ru — вручную; здесь — установка скачанного zip.';
+    tplHint.textContent = tplHintText();
     tree.replaceChildren();
     if (!cache.loaded) {
       if (!status.textContent) status.textContent = 'Шаблоны не загружены';
@@ -453,10 +705,5 @@ export function renderIbSourcePicker(root: HTMLElement, onNext: () => void): voi
   }
 
   applyVisibility();
-  if (ibSource === 'template') {
-    const selected = cache.templates.find((t) => t.dir === templatePath);
-    if (selected) fillSourceSelect(selected);
-  }
-  void loadTemplates().then(renderTemplates);
   refresh();
 }

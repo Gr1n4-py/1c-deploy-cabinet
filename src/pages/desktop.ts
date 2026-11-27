@@ -15,6 +15,10 @@ import { showToast } from '../components/toast';
 const TRASH_SVG =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"></path><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>';
 
+/** Значок карандаша для кнопки переименования проекта. */
+const PEN_SVG =
+  '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>';
+
 /** Значок VS Code для кнопки открытия проекта (упрощенная эмблема редактора). */
 const VSCODE_SVG =
   '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M23.15 2.587 18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .325 8.74L3.899 12 .325 15.26a1 1 0 0 0 .002 1.479L1.65 17.94c.34.29.84.33 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.942-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zM17.998 17.448 10.826 12l7.178-5.448v10.896z"/></svg>';
@@ -95,14 +99,15 @@ export function renderDesktopPage(app: HTMLElement): void {
         return;
       }
       case 'new': {
-        // Выбор источника ИБ прямо в центральной области; мастер открывается
-        // по «Следующий шаг» (см. src/components/ibSourcePicker.ts)
+        // Выбор способа развертки прямо в центральной области: три кнопки,
+        // поля способа — после выбора; мастер открывается по «Следующий шаг»
+        // (см. src/components/ibSourcePicker.ts)
         const panel = document.createElement('div');
         panel.className = 'new-source-panel';
         const head = document.createElement('h2');
         head.textContent = 'Добавить новый проект';
         const sub = document.createElement('p');
-        sub.textContent = 'Шаг 1. Выберите источник информационной базы.';
+        sub.textContent = 'Шаг 1. Выберите способ развертки.';
         panel.appendChild(head);
         panel.appendChild(sub);
         renderIbSourcePicker(panel, () => navigate('new-project'));
@@ -269,10 +274,26 @@ export function renderDesktopPage(app: HTMLElement): void {
       card.className = 'project-card';
       const main = document.createElement('div');
       main.className = 'project-card-main';
+      const nameRow = document.createElement('div');
+      nameRow.className = 'project-name-row';
       const name = document.createElement('div');
       name.className = 'project-name';
       name.textContent = p.name || p.projectDir;
-      main.appendChild(name);
+      nameRow.appendChild(name);
+      const ren = document.createElement('button');
+      ren.className = 'project-rename';
+      ren.type = 'button';
+      ren.title = 'Переименовать проект';
+      ren.setAttribute('aria-label', `Переименовать проект: ${p.name || p.projectDir}`);
+      ren.innerHTML = PEN_SVG;
+      ren.addEventListener('click', () => {
+        renameModal(p, () => {
+          showToast('Наименование проекта обновлено');
+          load();
+        });
+      });
+      nameRow.appendChild(ren);
+      main.appendChild(nameRow);
       const publishUrl = p.info?.publishUrl || p.publishUrl || '';
       if (p.info) {
         main.appendChild(projectInfoBlock(p.info, p.projectDir, publishUrl, p.infoUpdatedAt ?? ''));
@@ -374,6 +395,81 @@ export function renderDesktopPage(app: HTMLElement): void {
       card.appendChild(main);
       card.appendChild(actions);
       return card;
+    }
+
+    /** Модал переименования: поле ввода + Сохранить/Отмена (наименование в реестре). */
+    function renameModal(p: ProjectRecord, onDone: () => void): void {
+      const overlay = document.createElement('div');
+      overlay.className = 'modal-overlay';
+      const card = document.createElement('div');
+      card.className = 'modal-card';
+      const h = document.createElement('h3');
+      h.textContent = 'Переименовать проект';
+      const hint = document.createElement('p');
+      hint.textContent = `Проект: ${p.projectDir}`;
+      const label = document.createElement('label');
+      label.className = 'modal-field';
+      const cap = document.createElement('span');
+      cap.className = 'modal-field-label';
+      cap.textContent = 'Наименование';
+      const input = document.createElement('input');
+      input.className = 'wfield-input';
+      input.type = 'text';
+      input.maxLength = 200;
+      input.value = p.name || '';
+      input.placeholder = 'Наименование проекта';
+      label.appendChild(cap);
+      label.appendChild(input);
+      const buttons = document.createElement('div');
+      buttons.className = 'modal-buttons';
+      const cancel = document.createElement('button');
+      cancel.className = 'wbtn';
+      cancel.type = 'button';
+      cancel.textContent = 'Отмена';
+      const confirm = document.createElement('button');
+      confirm.className = 'wbtn wbtn-primary';
+      confirm.type = 'button';
+      confirm.textContent = 'Сохранить';
+      buttons.appendChild(cancel);
+      buttons.appendChild(confirm);
+      card.appendChild(h);
+      card.appendChild(hint);
+      card.appendChild(label);
+      card.appendChild(buttons);
+      overlay.appendChild(card);
+      page.appendChild(overlay);
+
+      const close = (): void => overlay.remove();
+      cancel.addEventListener('click', close);
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) close();
+      });
+      input.focus();
+      input.select();
+      const save = (): void => {
+        const name = input.value.trim();
+        if (!name) {
+          showToast('Укажите наименование проекта', 'warn');
+          input.focus();
+          return;
+        }
+        confirm.disabled = true;
+        void apiPost<{ ok: boolean; name: string }>('/api/projects/rename', { projectDir: p.projectDir, name }, 15000)
+          .then(() => {
+            overlay.remove();
+            onDone();
+          })
+          .catch((err) => {
+            const msg = (err as { data?: { error?: string } })?.data?.error ?? 'Не удалось переименовать проект';
+            showToast(msg, 'warn');
+            confirm.disabled = false;
+          });
+      };
+      confirm.addEventListener('click', save);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') save();
+        if (e.key === 'Escape') close();
+      });
     }
 
     function confirmDelete(p: ProjectRecord, onDone: () => void): void {

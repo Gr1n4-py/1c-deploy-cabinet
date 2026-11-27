@@ -8,6 +8,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+  /* Отступ до первой карточки сверху — как между карточками (gap) */
+  padding-top: 10px;
   margin-bottom: 10px;
 }
 
@@ -40,6 +42,33 @@
   font-size: 18px;
   font-weight: 700;
   color: var(--text);
+}
+
+.project-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.project-rename {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.project-rename:hover {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 /* Конфигурация — под наименованием проекта, тем же размером, что было у имени */
@@ -274,6 +303,20 @@
   justify-content: flex-end;
   gap: 10px;
   margin-top: 18px;
+}
+
+/* Поле ввода в модальном окне (переименование проекта) */
+
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.modal-field-label {
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .wbtn-danger {

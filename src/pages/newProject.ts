@@ -9,13 +9,20 @@ interface WizardState {
   name: string;
   projectDir: string;
   templateDir: string;
-  /** Источник базы: файл выгрузки .dt или установленный шаблон конфигурации (D13). */
+  /** Источник базы: .dt | шаблон конфигурации | существующая ИБ (D12). */
   ibSource: DeployIbSource;
   dtPath: string;
   /** Каталог версии выбранного шаблона (…\Разработчик\Имя\Версия). */
   templatePath: string;
   /** Источник в шаблоне: имя .dt или «1Cv8.cf» (конфигурация без данных). */
   templateSourceFile: string;
+  /** Существующая ИБ (ibSource=existing): дескриптор подключения. */
+  exKind: 'file' | 'server';
+  exPath: string;
+  exSrvr: string;
+  exRef: string;
+  exPublishUrl: string;
+  exInstallMcp: boolean;
   platformVersion: string;
   platformBinPath: string;
   ibcmdPath: string;
@@ -58,6 +65,12 @@ export function renderNewProjectPage(app: HTMLElement): void {
     dtPath: deployDraft.dtPath,
     templatePath: deployDraft.templatePath,
     templateSourceFile: deployDraft.templateSourceFile,
+    exKind: deployDraft.existing.kind,
+    exPath: deployDraft.existing.path,
+    exSrvr: deployDraft.existing.srvr,
+    exRef: deployDraft.existing.ref,
+    exPublishUrl: deployDraft.existing.publishUrl,
+    exInstallMcp: deployDraft.existing.installMcpExt,
     platformVersion: '',
     platformBinPath: '',
     ibcmdPath: '',
@@ -104,6 +117,8 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
   let platformsError = '';
   let platformsLoadedOnce = false;
   let deploying = false;
+  // Действие при непустой папке проекта (спрашивается у пользователя, 2026-11-13)
+  let dirAction: 'ask' | 'overwrite' | 'skip' = 'ask';
   let deployErrors: string[] = [];
   let done: DeployResult | null = null;
   let pollTimer: number | undefined;
@@ -309,9 +324,15 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
     // Выбранный источник ИБ — напоминание (меняется на вкладке рабочего стола)
     const srcNote = document.createElement('div');
     srcNote.className = 'wizard-source-note';
-    srcNote.textContent = state.ibSource === 'dt'
-      ? `Источник ИБ: файл выгрузки ${state.dtPath}`
-      : `Источник ИБ: шаблон конфигурации ${state.templatePath}${state.templateSourceFile ? ` (${state.templateSourceFile})` : ''}`;
+    if (state.ibSource === 'existing') {
+      srcNote.textContent = state.exKind === 'server'
+        ? `Источник ИБ: существующая серверная база ${state.exSrvr}\\${state.exRef}`
+        : `Источник ИБ: существующая файловая база ${state.exPath}`;
+    } else if (state.ibSource === 'dt') {
+      srcNote.textContent = `Источник ИБ: файл выгрузки ${state.dtPath}`;
+    } else {
+      srcNote.textContent = `Источник ИБ: шаблон конфигурации ${state.templatePath}${state.templateSourceFile ? ` (${state.templateSourceFile})` : ''}`;
+    }
     body.appendChild(srcNote);
 
     body.appendChild(textField('Имя проекта', 'name', { required: true, placeholder: 'например, МойПроект' }));
@@ -493,16 +514,29 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       hint: 'Не сохраняется в файлах кабинета — существует только в памяти мастера, пока не нажато «Развернуть». Шифрованное хранение (DPAPI) появится на этапе 0.',
     }));
     body.appendChild(textField('Префикс объектов', 'prefix', { required: true, placeholder: 'ФК_' }));
-    body.appendChild(textField('Порт публикации', 'publishPort', {
-      required: true,
-      placeholder: '8080',
-      hint: 'Порт portable Apache, больше 1024.',
-    }));
-    body.appendChild(textField('Каталог Apache', 'apacheDir', {
-      required: true,
-      placeholder: 'C:\\1C_Bases\\AI\\tools\\apache_portable\\Apache24',
-      browse: 'dir',
-    }));
+
+    // Публикация: Apache нужен любой новой ИБ и существующей файловой
+    // (публикация выполняется всегда, как при развертке новой базы).
+    // Для серверной ИБ публикацию делает администратор сервера.
+    const needApache = !(state.ibSource === 'existing' && state.exKind === 'server');
+    if (needApache) {
+      body.appendChild(textField('Порт публикации', 'publishPort', {
+        required: true,
+        placeholder: '8080',
+        hint: 'Порт portable Apache, больше 1024.',
+      }));
+      body.appendChild(textField('Каталог Apache', 'apacheDir', {
+        required: true,
+        placeholder: 'C:\\1C_Bases\\AI\\tools\\apache_portable\\Apache24',
+        browse: 'dir',
+      }));
+    }
+    else if (state.ibSource === 'existing') {
+      body.appendChild(textField('URL публикации', 'exPublishUrl', {
+        placeholder: 'http://localhost:8080/base',
+        hint: 'Необязательно: уже существующая веб-публикация базы — нужна для MCP-инструментов агента и статуса публикации в карточке.',
+      }));
+    }
 
     // Ручной ввод логина сбрасывает выбор из списка
     const userInput = fieldInputs.get('dbUser');
@@ -574,10 +608,32 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
   }
 
   function buildManifest() {
-    // Источник базы: .dt (файл или выгрузка из шаблона) либо 1Cv8.cf шаблона (D13)
+    // Источник базы: .dt (файл или выгрузка из шаблона) либо 1Cv8.cf шаблона (D13);
+    // существующая ИБ (D12) — дескриптор подключения без источника базы
     let dtPath = '';
     let templateCfPath = '';
-    if (state.ibSource === 'dt') {
+    let existing: {
+      kind: 'file' | 'server';
+      path: string;
+      srvr: string;
+      ref: string;
+      publishUrl: string;
+      installMcpExt: boolean;
+      publish: boolean;
+    } | null = null;
+    if (state.ibSource === 'existing') {
+      existing = {
+        kind: state.exKind,
+        path: state.exKind === 'file' ? state.exPath.trim() : '',
+        srvr: state.exKind === 'server' ? state.exSrvr.trim() : '',
+        ref: state.exKind === 'server' ? state.exRef.trim() : '',
+        publishUrl: state.exPublishUrl.trim(),
+        installMcpExt: state.exInstallMcp,
+        // Файловая ИБ публикуется всегда (как при развертке новой базы);
+        // серверную публикует администратор сервера
+        publish: state.exKind === 'file',
+      };
+    } else if (state.ibSource === 'dt') {
       dtPath = state.dtPath;
     } else if (state.templatePath && state.templateSourceFile) {
       if (/\.dt$/i.test(state.templateSourceFile)) {
@@ -586,6 +642,7 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
         templateCfPath = `${state.templatePath}\\1Cv8.cf`;
       }
     }
+    const needApache = !(state.ibSource === 'existing' && state.exKind === 'server');
     return {
       name: state.name,
       projectDir: state.projectDir,
@@ -593,6 +650,7 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       ibSource: state.ibSource,
       dtPath,
       templateCfPath,
+      ...(existing ? { existing } : {}),
       platformVersion: state.platformVersion,
       platformBinPath: state.platformBinPath,
       platformPath: state.platformBinPath
@@ -600,9 +658,16 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
         : '',
       ibcmdPath: state.ibcmdPath,
       dbUser: state.dbUser,
+      // Пароль обязателен в манифесте: без него mcp-1c/Конфигуратор получают
+      // пустой пароль и падают с «Пользователь ИБ не идентифицирован»
+      // (баг 2026-11-13). Ограничение D7: пароль лежит в manifest.json
+      // прогона открытым текстом до внедрения DPAPI.
+      dbPassword: state.dbPassword,
       prefix: state.prefix,
-      publishPort: Number(state.publishPort),
-      apacheDir: state.apacheDir,
+      publishPort: needApache ? Number(state.publishPort) : 0,
+      apacheDir: needApache ? state.apacheDir : '',
+      allowNonEmptyProjectDir: dirAction === 'overwrite',
+      skipProjectStep: dirAction === 'skip',
       features: {
         rulesAi: state.rulesAi,
         bslAnalyzer: state.bslAnalyzer,
@@ -639,14 +704,15 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
 
     body.appendChild(box);
 
-    // Список шагов runner (id должны совпадать с runner.ps1)
+    // Список шагов runner (id должны совпадать с runner.ps1; 04-ib-connect
+    // удален 2026-11-13 — существующая ИБ подключается без rac-проверки)
     const STEP_LIST: [string, string][] = [
       ['00-validate', 'Проверка манифеста'],
       ['01-platform', 'Платформа и ibcmd'],
       ['02-project', 'Создание проекта и копирование эталона'],
       ['03-config', 'Конфигурация .dev.env / env.json'],
       ['04-ib-create', 'Создание ИБ (источник базы)'],
-      ['05-locks', 'Проверка блокировок'],
+      ['05-locks', 'Блокировки / занятость базы'],
       ['06-mcp-ext', 'Установка расширения MCP_HTTPService'],
       ['07-cf-dump', 'Выгрузка конфигурации (src/cf)'],
       ['08-cfe-dump', 'Выгрузка расширений (src/cfe)'],
@@ -665,7 +731,12 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
         row.className = 'monitor-step ' + st;
         const dot = document.createElement('span');
         dot.className = 'monitor-dot';
-        dot.textContent = st === 'success' ? '✓' : st === 'error' ? '✕' : st === 'start' ? '▸' : '·';
+        // Текущий шаг — вращающийся кружок (как спиннер удаления проекта)
+        if (st === 'start') {
+          dot.classList.add('monitor-dot-running');
+        } else {
+          dot.textContent = st === 'success' ? '✓' : st === 'error' ? '✕' : '·';
+        }
         const label = document.createElement('span');
         label.textContent = st === 'success'
           ? title
@@ -765,6 +836,77 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
     void deploy();
   }
 
+  /** Диалог «папка проекта не пуста»: перезаписать / пропустить шаг / отменить. */
+  function showProjectDirAsk(projectDir: string): void {
+    const overlay = document.createElement('div');
+    overlay.className = 'deploy-ask-overlay';
+    const card = document.createElement('div');
+    card.className = 'deploy-ask-card';
+    const h = document.createElement('h3');
+    h.textContent = 'Папка проекта не пуста';
+    card.appendChild(h);
+    const path = document.createElement('p');
+    path.className = 'deploy-ask-path';
+    path.textContent = projectDir;
+    card.appendChild(path);
+    const ask = document.createElement('p');
+    ask.className = 'wfield-hint';
+    ask.textContent = 'Что сделать с существующей папкой?';
+    card.appendChild(ask);
+
+    const pick = document.createElement('div');
+    pick.className = 'wpick';
+    const options: { title: string; note: string; action: 'overwrite' | 'skip' }[] = [
+      {
+        title: 'Перезаписать все файлы',
+        note: 'Эталон (env.json, .kilo, tools/mcp-1c и структура каталогов) будет скопирован поверх существующих файлов',
+        action: 'overwrite',
+      },
+      {
+        title: 'Пропустить шаг создания проекта',
+        note: 'Папка останется как есть — выполнятся конфигурация (.dev.env / env.json), ИБ, дампы и остальные шаги',
+        action: 'skip',
+      },
+    ];
+    for (const o of options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wpick-btn';
+      const title = document.createElement('span');
+      title.className = 'wpick-title';
+      title.textContent = o.title;
+      const note = document.createElement('span');
+      note.className = 'wpick-note';
+      note.textContent = o.note;
+      btn.appendChild(title);
+      btn.appendChild(note);
+      btn.addEventListener('click', () => {
+        overlay.remove();
+        dirAction = o.action;
+        void deploy();
+      });
+      pick.appendChild(btn);
+    }
+    card.appendChild(pick);
+
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'wbtn deploy-ask-cancel';
+    cancel.textContent = 'Отменить развертку';
+    cancel.addEventListener('click', () => {
+      overlay.remove();
+      dirAction = 'ask';
+      deploying = false;
+      deployErrors = [];
+      deployErrorsEl.textContent = '';
+      updateFooter();
+    });
+    card.appendChild(cancel);
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  }
+
   async function deploy(): Promise<void> {
     deploying = true;
     deployErrors = [];
@@ -773,7 +915,12 @@ function buildWizard(app: HTMLElement, state: WizardState): void {
       done = await apiPost<DeployResult>('/api/deploy', buildManifest());
       showToast('Развертка создана');
     } catch (err) {
-      const data = (err as { data?: { errors?: string[] } }).data;
+      const data = (err as { data?: { code?: string; errors?: string[]; projectDir?: string } }).data;
+      if (data?.code === 'projectDirNotEmpty') {
+        deploying = false;
+        showProjectDirAsk(data.projectDir ?? state.projectDir);
+        return;
+      }
       deployErrors = data?.errors ?? ['Не удалось связаться с бэкендом — запустите приложение кабинета'];
     }
     deploying = false;

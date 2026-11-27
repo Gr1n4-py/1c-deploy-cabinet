@@ -1,6 +1,7 @@
-﻿# Core.Infobase — создание ИБ из .dt, проверка блокировок, дампы cf/cfe.
-# Перенос разделов 5-6 скрипта. Функции принимают путь ИБ (файловая);
-# дескриптор серверной ИБ подключается в части 2 (D12).
+﻿# Core.Infobase — создание ИБ из .dt/cf, проверка блокировок, дампы cf/cfe.
+# Файловые ИБ — через ibcmd (--db-path). Серверные (D12): дампы — пакетный
+# Конфигуратор /DumpConfigToFiles (ibcmd к кластеру подключаться не умеет);
+# rac-проверки удалены (см. комментарий перед Export-CoreServerDump).
 
 # Создает файловую ИБ через ibcmd infobase create --restore и восстанавливает .dt.
 # Идемпотентно: если в каталоге ИБ уже есть файлы — шаг пропускается.
@@ -168,6 +169,150 @@ function Assert-CoreIbFree {
         }
         Start-Sleep -Seconds 5
     }
+}
+
+# ---------- серверная ИБ (D12): пакетный Конфигуратор ----------
+# (rac-проверки удалены 2026-11-13 по решению пользователя: база серверная
+# заведомо рабочая, а RAS (порт 1545) на чужих серверах часто не опубликован;
+# адрес и занятость базы проверит пакетный Конфигуратор на шаге дампов)
+
+# Дамп конфигурации/расширений серверной ИБ через пакетный Конфигуратор
+# (/DumpConfigToFiles, работает через кластер). AllExtensions — только
+# расширения (по каталогу на расширение), как ibcmd config export all-extensions.
+function Export-CoreServerDump {
+    param(
+        [string]$DesignerExe,
+        [string]$Srvr,
+        [string]$Ref,
+        [string]$DbUser,
+        [string]$DbPassword,
+        [string]$ProjectDir,
+        [switch]$AllExtensions,
+        [string]$Step = '07-cf-dump',
+        # Сторож зависания: столько секунд без изменений журнала и каталога
+        # выгрузки считаем шагом зависшим (Конфигуратор ждет скрытый диалог)
+        [int]$IdleWatchSec = 600
+    )
+    if (-not (Test-Path -LiteralPath $DesignerExe)) {
+        throw "Конфигуратор не найден: $DesignerExe"
+    }
+    if (-not $AllExtensions) {
+        $target = Join-Path $ProjectDir (Join-Path 'src' 'cf')
+        $marker = Join-Path $target 'Configuration.xml'
+        $label = 'конфигурации'
+        $outLog = 'cf-dump-designer.log'
+        $stepLabel = '07-cf-dump'
+    }
+    else {
+        $target = Join-Path $ProjectDir (Join-Path 'src' 'cfe')
+        $marker = ''
+        $label = 'расширений'
+        $outLog = 'cfe-dump-designer.log'
+        $stepLabel = '08-cfe-dump'
+    }
+    if ($Step) { $stepLabel = $Step }
+
+    $alreadyDone = if ($marker) {
+        (Test-Path -LiteralPath $target -PathType Container) -and (Test-Path -LiteralPath $marker)
+    } else {
+        (Test-Path -LiteralPath $target -PathType Container) -and `
+            ((Get-ChildItem -LiteralPath $target -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Configuration.xml') } |
+                Measure-Object).Count -gt 0)
+    }
+    if ($alreadyDone) {
+        Write-StepEvent -Step $stepLabel -Phase 'success' -Detail "Выгрузка ${label} уже есть: $target — пропуск"
+        Write-Host "  Обнаружена выгрузка ${label} в $target, пропускаю." -ForegroundColor DarkGray
+        return
+    }
+
+    New-Item -ItemType Directory -Path $target -Force | Out-Null
+    $outFilePath = Join-Path $ProjectDir (Join-Path 'build' $outLog)
+    New-Item -ItemType Directory -Path (Split-Path -Parent $outFilePath) -Force | Out-Null
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $conn = 'Srvr="' + $Srvr + '";Ref="' + $Ref + '";'
+    $cmdArgs = @('DESIGNER', '/IBConnectionString', $conn)
+    if ($DbUser) {
+        $cmdArgs += @('/N', $DbUser)
+        if ($DbPassword) { $cmdArgs += @('/P', $DbPassword) }
+    }
+    if ($AllExtensions) {
+        $cmdArgs += @('/DumpConfigToFiles', $target, '-AllExtensions')
+    }
+    else {
+        $cmdArgs += @('/DumpConfigToFiles', $target)
+    }
+    Write-StepProgress -Step $stepLabel -Detail "Выгрузка ${label} через пакетный Конфигуратор"
+
+    # PS 5.1: квотируем аргументы с пробелами/кавычками вручную; журнал — /Out
+    $argList = ($cmdArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $fullArgs = $argList + ' /Out "' + $outFilePath + '"'
+    $proc = Start-Process -FilePath $DesignerExe -ArgumentList $fullArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput ($outFilePath + '.stdout.log') -RedirectStandardError ($outFilePath + '.stderr.log')
+    # Сторож зависания (2026-11-13): пакетный Конфигуратор иногда молча ждет
+    # скрытый диалог (подключение, лицензия, подтверждение) — процесс живет,
+    # но журнал /Out и каталог выгрузки не меняются. Если нет активности
+    # IdleWatchSec секунд — снимаем процесс и падаем с понятной ошибкой.
+    $lastActivity = Get-Date
+    $lastStamp = -1L
+    $idleReportedSec = -30
+    while (-not $proc.HasExited) {
+        $proc | Wait-Process -Timeout 2 -ErrorAction SilentlyContinue | Out-Null
+        $stamp = 0L
+        $outItem = Get-Item -LiteralPath $outFilePath -ErrorAction SilentlyContinue
+        if ($outItem) { $stamp += $outItem.Length }
+        Get-ChildItem -LiteralPath $target -Recurse -File -ErrorAction SilentlyContinue |
+            ForEach-Object { $stamp += $_.Length }
+        if ($stamp -ne $lastStamp) {
+            $lastStamp = $stamp
+            $lastActivity = Get-Date
+            Write-StepProgress -Step $stepLabel -Detail "Выгрузка ${label} выполняется ($($sw.Elapsed.ToString('mm\:ss')))"
+        }
+        else {
+            $idleSec = [int]((Get-Date) - $lastActivity).TotalSeconds
+            if ($idleSec - $idleReportedSec -ge 30) {
+                $idleReportedSec = $idleSec
+                Write-StepProgress -Step $stepLabel -Detail "Выгрузка ${label}: нет новых данных ${idleSec}с ($($sw.Elapsed.ToString('mm\:ss')))"
+            }
+            if ($idleSec -ge $IdleWatchSec) {
+                try { $proc.Kill() } catch { }
+                Start-Sleep -Seconds 2
+                $tail = ((Get-Content -LiteralPath $outFilePath -Tail 10 -ErrorAction SilentlyContinue) -join ' | ')
+                throw ("Выгрузка ${label} прервана по бездействию: Конфигуратор более $IdleWatchSec секунд не писал журнал и файлы — " +
+                    "вероятно, процесс ждет скрытый диалог (подключение, лицензия, подтверждение). " +
+                    "Проверьте выгрузку вручную в видимом окне Конфигуратора: `"$DesignerExe`" DESIGNER /IBConnectionString '$conn' /N '$DbUser' /DumpConfigToFiles '$target'. " +
+                    "Журнал: $outFilePath. Хвост: $tail")
+            }
+        }
+    }
+    if ($proc.ExitCode -ne 0) {
+        $tail = ''
+        if (Test-Path -LiteralPath $outFilePath) {
+            $tail = ((Get-Content -LiteralPath $outFilePath -Tail 20 -ErrorAction SilentlyContinue) -join ' | ')
+        }
+        throw "Пакетный Конфигуратор не смог выгрузить ${label} (код $($proc.ExitCode)). Журнал: $outFilePath. Хвост: $tail"
+    }
+    if ($AllExtensions) {
+        $cfeDirs = @(Get-ChildItem -LiteralPath $target -Directory -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Configuration.xml') })
+        if ($cfeDirs.Count -eq 0) {
+            Write-StepEvent -Step $stepLabel -Phase 'success' -Detail 'В ИБ расширения не найдены'
+            Write-Host '  В ИБ расширения не найдены.' -ForegroundColor DarkGray
+        }
+        else {
+            $extNames = $cfeDirs.Name -join ', '
+            Write-StepEvent -Step $stepLabel -Phase 'success' -Detail "Выгружено расширений: $($cfeDirs.Count) ($extNames) ($($sw.Elapsed.ToString('hh\:mm\:ss')))"
+            Write-Host "  Выгружено расширений: $($cfeDirs.Count) ($extNames)" -ForegroundColor Green
+        }
+    }
+    else {
+        if (-not (Test-Path -LiteralPath $marker)) {
+            throw "Configuration.xml не найден в $target после выгрузки. Журнал: $outFilePath"
+        }
+        Write-StepEvent -Step $stepLabel -Phase 'success' -Detail "Конфигурация выгружена в src/cf ($($sw.Elapsed.ToString('hh\:mm\:ss')))"
+        Write-Host '  Конфигурация выгружена (пакетный Конфигуратор).' -ForegroundColor Green
+    }
+    Write-BslLog "Выгрузка ${label} серверной ИБ ${Srvr}\${Ref} завершена ($($sw.Elapsed.ToString('hh\:mm\:ss')))"
 }
 
 # Дамп основной конфигурации: ibcmd infobase config export -> src/cf.

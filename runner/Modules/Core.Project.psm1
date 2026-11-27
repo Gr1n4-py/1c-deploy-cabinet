@@ -77,6 +77,9 @@ function New-CoreProjectStructure {
 }
 
 # Патч .dev.env значениями манифеста (перенос раздела 4).
+# Дескриптор ИБ (D12): IbKind file|server; для file — IbPath, для server —
+# IbSrvr/IbRef. PublishUrl — известный URL публикации (пишется позже шагом
+# публикации; здесь очищается, чтобы не остался от прошлого прогона).
 function Set-CoreDevEnv {
     param(
         [string]$ProjectDir,
@@ -85,6 +88,9 @@ function Set-CoreDevEnv {
         [string]$PlatformVersion,
         [string]$IbPath,
         [string]$IbKind,
+        [string]$IbSrvr = '',
+        [string]$IbRef = '',
+        [string]$PublishUrl = '',
         [string]$DbUser,
         [string]$DbPassword,
         [string]$Prefix,
@@ -105,6 +111,15 @@ function Set-CoreDevEnv {
     }
     Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_PATH'   -Value $IbPath
     Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_KIND'   -Value $IbKind
+    if ($IbKind -eq 'server') {
+        Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_SRVR' -Value $IbSrvr
+        Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_REF'  -Value $IbRef
+    }
+    else {
+        Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_SRVR' -Value ''
+        Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_REF'  -Value ''
+    }
+    Set-DevEnvValue -Path $devEnvPath -Key 'INFOBASE_PUBLISH_URL' -Value $PublishUrl
     Set-DevEnvValue -Path $devEnvPath -Key 'IB_USER'         -Value $DbUser
     Set-DevEnvValue -Path $devEnvPath -Key 'IB_PASSWORD'     -Value $DbPassword
     Set-DevEnvValue -Path $devEnvPath -Key 'EXPORT_PATH'     -Value 'src\cf'
@@ -112,21 +127,24 @@ function Set-CoreDevEnv {
     Set-DevEnvValue -Path $devEnvPath -Key 'PREFIX'          -Value $Prefix
     Set-DevEnvValue -Path $devEnvPath -Key 'NEW_OBJECTS_IN'  -Value $NewObjectsIn
     Write-Host '  Обновлено: .dev.env (PLATFORM_*, INFOBASE_*, IB_*, EXPORT_*, PREFIX, NEW_OBJECTS_IN)' -ForegroundColor Green
-    Write-BslLog 'Обновлен .dev.env'
+    Write-BslLog "Обновлен .dev.env (INFOBASE_KIND=$IbKind)"
 }
 
-# Патч env.json профиля default (перенос раздела 4, файловая ИБ; серверный
-# вариант соединения добавляется в части 2 вместе с дескриптором ИБ).
+# Патч env.json профиля default (перенос раздела 4). Соединение ИБ строится
+# из дескриптора (D12): file — /F"путь", server — /S"srvr\ref".
 function Set-CoreEnvJson {
     param(
         [string]$ProjectDir,
+        [string]$IbKind,
         [string]$IbPath,
+        [string]$IbSrvr,
+        [string]$IbRef,
         [string]$DbUser,
         [string]$DbPassword,
         [string]$PlatformVersion
     )
     $envJsonPath = Join-Path $ProjectDir 'env.json'
-    $ibConnValue = '/F"' + $IbPath + '"'
+    $ibConnValue = if ($IbKind -eq 'server') { '/S"' + $IbSrvr + '\' + $IbRef + '"' } else { '/F"' + $IbPath + '"' }
     Set-EnvJsonValue -Path $envJsonPath -Key '--ibconnection' -Value $ibConnValue
     Set-EnvJsonValue -Path $envJsonPath -Key '--db-user'      -Value $DbUser
     Set-EnvJsonValue -Path $envJsonPath -Key '--db-pwd'       -Value $DbPassword
@@ -137,5 +155,5 @@ function Set-CoreEnvJson {
     Set-EnvJsonValue -Path $envJsonPath -Key '--root'      -Value '.'
     Set-EnvJsonValue -Path $envJsonPath -Key '--workspace' -Value '.'
     Write-Host '  Обновлено: env.json --ibconnection / --db-user / --v8version / --root' -ForegroundColor Green
-    Write-BslLog 'Обновлен env.json'
+    Write-BslLog "Обновлен env.json ($ibConnValue)"
 }
